@@ -158,6 +158,9 @@ const categoryIcon=kind=>({salary:'wallet',card_spend:'wallet',bank:'wallet',top
 const candidateIcon=kind=>({finance:'wallet',homeflow_task:'today',vocabulary:'book',sentence:'book'}[kind]||'links');
 const integrationLabel=state=>({synced:'已同步',linked_existing:'已关联',failed:'同步失败',pending:'待确认'}[state]||'待确认');
 const current=ref(null),detailTab=ref('original'),detailCandidates=ref([]),detailLoading=ref(false),amountVisible=ref(false);
+const unreviewedFields=computed(()=>(current.value?.fields||[]).filter(f=>f.review_state==='unreviewed'));
+const pendingLinks=computed(()=>detailCandidates.value.filter(c=>
+  ['finance','homeflow_task'].includes(c.candidate_kind) && !['synced','linked_existing'].includes(c.integration_state)));
 const canManageCurrent=computed(()=>current.value?.can_manage===true);
 // Ignore stale document responses after another document opens, the detail closes or the account changes.
 let detailOpenSerial=0;
@@ -554,6 +557,7 @@ function selectChoice(value){
 }
 function closeNestedSheet(){
  if(sheet.value==='choicePicker')backChoice();
+ else if(sheet.value==='importSources' && importSourceFirst.value)closeSheet();
  else if(sheet.value==='importSources')sheet.value='import';
  else closeSheet();
 }
@@ -1069,8 +1073,10 @@ async function saveDocAiProvider(){
  closeSheet();await openDoc(id);flash('已保存 AI 选择');}catch(e){problem(e);}finally{busy.value=false;}
 }
 function closeSheet(){if(sheet.value==='original')revokeOriginal();translationConsent.value=false;attachmentActionsTarget.value=null;importOcrEngine.value='local';importOcrSpaceConsent.value=false;importOcrSpacePage.value=1;importPdfPages.value=1;missingYearDateDraft.value='';missingYearConfirmed.value=false;ocrSpaceConsent.value=false;ocrProgress.value='';aiProvider.value='';geminiConsent.value=false;docGeminiConsent.value=false;choiceField.value='';choiceSearch.value='';choiceReturnSheet.value='';swipeTrashTarget.value=null;if(sheet.value==='gmail'){gmailGeneration++;gmailBusy.value=false;gmailItems.value=[];gmailNext.value=null;gmailSearched.value=false;gmailLastQuery.value='';}calendarLink.value='';passwordDraft.current_password='';passwordDraft.new_password='';passwordDraft.confirm_password='';sheet.value='';editTextDraft.value='';localImportNote.value='';fileDraft.value=null;fileSource.value='local_file';ocrAttachmentPending.value=null;ocrRetryStale.value=false;ocrRetryEmpty.value=false;fileText.value='';fileWarning.value='';fileRetention.value='original';textDraft.text='';textDraft.title='';textDraft.source_type='text';textDraft.retention='summary';if(fileInput.value)fileInput.value.value='';if(localTextInput.value)localTextInput.value.value='';}
-function openImport(mode='text'){
-  inputMode.value=mode;sheet.value='import';
+const importSourceFirst=ref(false);
+function openImport(mode){
+  importSourceFirst.value=!mode;
+  inputMode.value=mode||'text';sheet.value=mode?'import':'importSources';
 }
 async function parseSelectedFileWithOcr(file,epoch){
   const unchanged=()=>accountEpoch.isCurrent(epoch)&&fileDraft.value===file;
@@ -2042,6 +2048,8 @@ onBeforeUnmount(()=>{if(aiStatusInterval!==null)clearInterval(aiStatusInterval);
         {{current.fields?.find(f=>f.field_key==='merchant'&&f.review_state!=='rejected')?.normalized_value||'商户待核验'}}
         <template v-if="current.fields?.some(f=>['transaction_at','transaction_date'].includes(f.field_key)&&f.review_state!=='rejected')"> · {{current.fields?.find(f=>f.field_key==='transaction_at'&&f.review_state!=='rejected')?.normalized_value||current.fields?.find(f=>f.field_key==='transaction_date'&&f.review_state!=='rejected')?.normalized_value}}</template>
       </p>
+      <button v-if="canManageCurrent && unreviewedFields.length" type="button" class="secondary full" @click="detailTab='finance';startField(unreviewedFields[0])">核对 {{unreviewedFields.length}} 个字段</button>
+      <button v-else-if="canManageCurrent && pendingLinks.length" type="button" class="secondary full" @click="detailTab='tasks'">预览 {{pendingLinks.length}} 项联动建议</button>
       <div class="detail-tabs-sticky"><div class="segments detail-tabs"><button v-for="t in [{id:'original',name:'原文'},{id:'explain',name:'中文解释'},{id:'finance',name:'字段'},{id:'tasks',name:'待办'},{id:'study',name:'学习'}]" :key="t.id" :class="{selected:detailTab===t.id}" @click="detailTab=t.id">{{t.name}}</button></div></div>
       <section v-if="detailTab==='explain'">
         <div v-if="['policy','government','terms','campaign'].includes(current.category)" class="content-card policy-check-card">
@@ -2166,7 +2174,7 @@ onBeforeUnmount(()=>{if(aiStatusInterval!==null)clearInterval(aiStatusInterval);
       <div class="grabber"></div>
       <template v-if="sheet==='import'"><h2>扫描 / 导入文书</h2>
   <!-- Import source is common to both modes; keep it ABOVE the mode selector. -->
-  <button class="secondary full import-source-toggle" type="button" @click="sheet='importSources'">选择导入来源（本地 / Gmail / Google Drive）<UiIcon name="chevron-right" :size="18"/></button>
+  <button class="secondary full import-source-toggle" type="button" @click="importSourceFirst=false;sheet='importSources'">更换导入来源<UiIcon name="chevron-right" :size="18"/></button>
   <div class="segments"><button :class="{selected:inputMode==='text'}" @click="inputMode='text'">粘贴文字</button><button :class="{selected:inputMode==='file'}" @click="inputMode='file'">文件 / 照片</button></div><template v-if="inputMode==='text'"><label class="form-label">标题（可选）<input v-model="textDraft.title" maxlength="200" placeholder="例如：11 月电费通知" /></label><label class="form-label">日文内容<textarea v-model="textDraft.text" rows="7" maxlength="100000" placeholder="从苹果邮件复制正文，或粘贴可复制的 PDF／Google Drive 文字…"></textarea></label><p v-if="localImportNote" class="fine-print">{{localImportNote}}</p><div class="choice-form-field"><span class="choice-field-label">来源</span><button type="button" class="choice-field-control" @click="openChoice('textSource')"><span>{{choiceLabel('textSource')}}</span><UiIcon name="chevron-right" :size="18"/></button></div><div class="choice-form-field"><span class="choice-field-label">保存方式</span><button type="button" class="choice-field-control" @click="openChoice('textRetention')"><span>{{choiceLabel('textRetention')}}</span><UiIcon name="chevron-right" :size="18"/></button></div></template>
         <template v-else><div class="upload-box"><p>{{fileDraft?fileDraft.name:'选择 PDF、Word、Excel、PowerPoint 或照片'}}</p><button class="secondary" @click="fileInput?.click()">选取文件</button><input ref="fileInput" type="file" accept="image/jpeg,image/png,image/webp,image/*,.pdf,.docx,.xlsx,.pptx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet,application/vnd.openxmlformats-officedocument.presentationml.presentation" class="visually-hidden" @change="selectFile" /></div><p v-if="ocrProgress" class="fine-print" role="status">{{ocrProgress}}</p><p v-if="fileWarning" class="fine-print" role="status">{{fileWarning}}</p><template v-if="fileDraft && (fileDraft.type==='application/pdf'||/\.pdf$/i.test(fileDraft.name)||/^image\/(?:jpeg|png|webp)$/.test(fileDraft.type))"><div class="ocr-method-row"><button type="button" class="choice-field-control" @click="openChoice('importOcrEngine')"><span class="ocr-choice-text"><span class="ocr-method-label">识别方式</span><strong>{{choiceLabel('importOcrEngine')}}</strong></span><UiIcon name="chevron-right" :size="18"/></button><button type="button" class="secondary ocr-run-button" :disabled="busy" @click="runSelectedImportOcr"><UiIcon name="scan" :size="17"/>识别</button></div><div v-if="importOcrEngine==='ocr_space'||importOcrEngine==='workers_ai'" class="ocr-cloud-options"><label v-if="fileDraft.type==='application/pdf'||/\.pdf$/i.test(fileDraft.name)" class="ocr-page-control">第 <input type="number" min="1" :max="importPdfPages" step="1" v-model.number="importOcrSpacePage"/> 页（共 {{importPdfPages}} 页）</label><label class="check-row"><input type="checkbox" v-model="importOcrSpaceConsent"/>同意发送所选{{fileDraft.type==='application/pdf'||/\.pdf$/i.test(fileDraft.name)?'页':'图片'}}至 {{importOcrEngine==='ocr_space'?'OCR.space':'Workers AI'}}</label></div></template><label v-if="/\.(pdf|docx|xlsx|pptx|jpe?g|png|webp)$/i.test(fileDraft?.name||'')" class="form-label">提取的文字（请核对后保存）<textarea v-model="fileText" rows="6" maxlength="100000" placeholder="OCR 尚未提取到内容，可手动补充原文"></textarea></label><div class="choice-form-field"><span class="choice-field-label">保存方式</span><button type="button" class="choice-field-control" @click="openChoice('fileRetention')"><span>{{choiceLabel('fileRetention')}}</span><UiIcon name="chevron-right" :size="18"/></button></div><p class="fine-print">支持本地文字提取；图片按需压缩。</p></template>
 
@@ -2184,6 +2192,10 @@ onBeforeUnmount(()=>{if(aiStatusInterval!==null)clearInterval(aiStatusInterval);
       <template v-else-if="sheet==='docAiProvider'"><h2>为当前文书选择 AI</h2><p class="fine-print">仅影响本份文书。</p><div class="choice-form-field"><span class="choice-field-label">分析引擎</span><button class="choice-field-control" type="button" @click="openChoice('docAiProvider')"><span>{{choiceLabel('docAiProvider')}}</span><UiIcon name="chevron-right" :size="18"/></button></div><label v-if="docAiProvider==='gemini'" class="check-row"><input type="checkbox" v-model="docGeminiConsent"/>同意将本份文书发送至 Gemini（可能产生费用）</label><div class="sheet-actions"><button class="secondary" @click="closeSheet">取消</button><button class="primary" :disabled="busy" @click="saveDocAiProvider">保存选择</button></div></template>
       <template v-else-if="sheet==='importSources'">
   <h2>选择导入来源</h2>
+  <label class="choice-picker-file"><UiIcon name="file" :size="20"/><span>拍照</span>
+    <input type="file" class="visually-hidden" accept="image/*" capture="environment" @change="selectFile"/>
+  </label>
+  <button class="choice-picker-file" type="button" @click="inputMode='text';sheet='import'"><UiIcon name="file-text" :size="20"/><span>粘贴文字</span></button>
   <label class="choice-picker-file"><UiIcon name="file" :size="20"/><span>上传 PDF / 图片 / Office</span><UiIcon name="chevron-right" :size="18"/>
     <input type="file" class="visually-hidden" accept="image/*,.pdf,.docx,.xlsx,.pptx,application/pdf" @change="selectFile"/>
   </label>
@@ -2192,7 +2204,7 @@ onBeforeUnmount(()=>{if(aiStatusInterval!==null)clearInterval(aiStatusInterval);
   </label>
   <button class="choice-picker-file" type="button" @click="openGmailSheet"><UiIcon name="mail" :size="20"/><span>Gmail</span><UiIcon name="chevron-right" :size="18"/></button>
   <button class="choice-picker-file" type="button" @click="openDriveSheet"><UiIcon name="file" :size="20"/><span>Google Drive</span><UiIcon name="chevron-right" :size="18"/></button>
-  <div class="sheet-actions"><button class="secondary full" @click="sheet='import'">返回</button></div>
+  <div class="sheet-actions"><button class="secondary full" @click="closeNestedSheet">{{importSourceFirst?'取消':'返回'}}</button></div>
 </template>
 <template v-else-if="sheet==='drive'">
   <header class="google-source-header">

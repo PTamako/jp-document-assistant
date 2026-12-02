@@ -37,7 +37,7 @@ test('picker uses search, shows selection, and returns to parent without applyin
 });
 test('new document import uses one provider menu and single-choice retention/source fields',()=>{
  const imp=part("<template v-if=\"sheet==='import'\">","<template v-else-if=\"sheet==='importSources'\">");
- assert.match(imp,/@click="sheet='importSources'"/);
+ assert.match(imp,/@click="importSourceFirst=false;sheet='importSources'"/);
  assert.match(imp,/openChoice\('textSource'\)/);
  assert.match(imp,/openChoice\('textRetention'\)/);
  assert.match(imp,/openChoice\('fileRetention'\)/);
@@ -52,7 +52,7 @@ test('new document import uses one provider menu and single-choice retention/sou
  assert.match(provider,/@click="openDriveSheet"/);
  assert.match(provider,/@click="openGmailSheet"/);
  assert.doesNotMatch(provider,/iPhone|safariGoogleGuide/);
- assert.match(provider,/@click="sheet='import'"/);
+ assert.match(provider,/@click="closeNestedSheet"/);
  assert.doesNotMatch(provider,/window\.localStorage|setInterval/);
 });
 test('picker preserves draft values while returning to parent and overlay closes only nested level',()=>{
