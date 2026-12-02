@@ -34,7 +34,7 @@ export async function fetchBoundedJson(fetcher,request,{timeoutMs,maxBytes}){
     const length=Number(response.headers.get('Content-Length')||0);
     if(length>maxBytes)throw error('OUTBOUND_BODY_TOO_LARGE');
     reader=response.body?.getReader();
-    const decoder=new TextDecoder();
+    const decoder=new TextDecoder('utf-8',{fatal:true});
     let raw='',bytes=0;
     try{
       while(reader){

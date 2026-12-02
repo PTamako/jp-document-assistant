@@ -140,6 +140,21 @@ for(const kind of ['sync','translation']){
     });
     try{assert.equal((await f.send()).status,200);assert.equal(calls,1);}finally{f.close();}
   });
+
+  test(kind+' rejects malformed split UTF-8 instead of persisting replacement characters',async()=>{
+    const field=kind==='sync'?'remote_id':'translation';
+    const chunks=[new TextEncoder().encode('{"ok":true,"'+field+'":"'),
+      new Uint8Array([0xe6]),new Uint8Array([0x28]),new TextEncoder().encode('"}')];
+    let offset=0;
+    const f=fixture(kind,async()=>new Response(new ReadableStream({pull(c){
+      if(offset===chunks.length)c.close();else c.enqueue(chunks[offset++]);
+    }})));
+    try{
+      const response=await f.send();assert.equal(response.status,503);
+      assert.equal((await response.json()).code,kind==='sync'?'BRIDGE_UNCONFIRMED':'PROVIDER_UNAVAILABLE');
+      assertNoCompletion(f,kind);
+    }finally{f.close();}
+  });
 }
 
 test('unknown sync completion retries the identical key and fingerprint, never accepting a late older response',async t=>{
