@@ -32,8 +32,9 @@
     "APP_ENV":"production",
     "HOMEFLOW_SSO_ENABLED": "true",
     "DOCUMENT_EXECUTION_ENABLED": "true",
-    "DOCUMENT_STUDY_EXECUTION_ENABLED": "true",
-    "DOCUMENT_TASK_EXECUTION_ENABLED": "true",
+    // Personal tasks and study sync directly to the verified actor; legacy approval execution stays off.
+    "DOCUMENT_STUDY_EXECUTION_ENABLED": "false",
+    "DOCUMENT_TASK_EXECUTION_ENABLED": "false",
     "DOCUMENT_APPROVAL_SUBMISSION_ENABLED": "true",
     "DOCUMENT_ACCOUNT_VERIFY_ENABLED": "true",
     "HOMEFLOW_OAUTH_ORIGIN":"https://homeflow.yupan6706.workers.dev",
