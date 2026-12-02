@@ -6,6 +6,7 @@ import { isUnsupportedBalanceMovement } from '../shared/balance-movement.js';
 import {resolveJapaneseReading} from '../shared/japanese-readings.js';
 import {personalSbiReady,commitPersonalSbiCandidate,personalSbiReceiptStatus} from './document-personal-sbi.js';
 import { json, bad, readJson, failure } from './http.js';
+import {fetchBoundedJson} from './outbound-response.js';
 const TARGETS={finance:'kakebo',homeflow_task:'homeflow',vocabulary:'zhixue',sentence:'zhixue'};
 const CONFIRMATIONS={finance:'CONFIRM_ACCOUNTING',homeflow_task:'CONFIRM_TASK',vocabulary:'CONFIRM_STUDY',sentence:'CONFIRM_STUDY'};
 const first=(db,s,...a)=>db.prepare(s).bind(...a).first();
@@ -511,8 +512,10 @@ export async function commitCandidate(request,env,p,id){
   const signature=await hmacHex(dest.secret,`${timestamp}\n${raw}`);
   let answer;
   try{
-    const response=await dest.fetcher(new Request(dest.url,{method:'POST',redirect:'manual',headers:{'Content-Type':'application/json','X-DA-Timestamp':timestamp,'X-DA-Signature':signature,'Idempotency-Key':key},body:raw}));
-    answer=await readJson(response,16000).catch(()=>({}));
+    const {response,data:reply}=await fetchBoundedJson(dest.fetcher,
+      new Request(dest.url,{method:'POST',redirect:'manual',headers:{'Content-Type':'application/json','X-DA-Timestamp':timestamp,'X-DA-Signature':signature,'Idempotency-Key':key},body:raw}),
+      {timeoutMs:16000,maxBytes:16000});
+    answer=reply||{};
     // A known 4xx is a definitive no-write outcome; expose only a safe code.
     const rejected=classifyBridgeRejection(target,response.status,answer);
     if(rejected){
