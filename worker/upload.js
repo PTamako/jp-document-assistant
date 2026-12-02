@@ -45,6 +45,8 @@ export async function attachPage(request,env,p,id){
     }catch{bad('R2 原件缺失或补传失败，未确认附件复用成功','R2_REPAIR_FAILED',503);}
     return json({ok:true,reused:true,attachment_id:prior.id});
   }
+  const count=await first(env.DB,'SELECT COUNT(*) n FROM attachments WHERE document_id=?',id);
+  if(count.n>=30)bad('每份文书最多30个附件','ATTACHMENT_LIMIT',413);
   const quality='web-upload-v1';
   let obj=await first(env.DB,"SELECT id,object_key FROM storage_objects WHERE owner_id=? AND sha256=? AND mime=? AND quality_profile=? AND state='ready'",
     doc.owner_id,digest,mime,quality);
@@ -66,8 +68,6 @@ export async function attachPage(request,env,p,id){
     }catch{return failure('UPLOAD_PARTIAL','上传未完成，已记录存储对象供人工清理/重试',503);}
     obj={id:oid,object_key:key};
   }
-  const count=await first(env.DB,'SELECT COUNT(*) n FROM attachments WHERE document_id=?',id);
-  if(count.n>=30)bad('每份文书最多30个附件','ATTACHMENT_LIMIT',413);
   const aid=randomToken(16);
   try{
     const changed=await batch(env.DB,[
