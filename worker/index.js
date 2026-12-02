@@ -22,7 +22,8 @@ import {ocrSpaceImportPreview} from './ocr-space-preview.js';
 import {workersAiImportPreview} from './ocr-import-preview.js';
 import {analyzeDocumentAi,getDocumentAiCache} from './intelligence.js';
 import {geminiQuotaUsage} from './gemini-budget.js';
-import {enqueueDocumentAi,processDocumentAiJob,getDocumentAiJob,runDueDocumentAiJobs} from './ai-jobs.js';
+import {enqueueDocumentAi,processDocumentAiJob,getDocumentAiJob} from './ai-jobs.js';
+import {runDocumentAiScheduled} from './ai-scheduled.js';
 import { calendarStatus,createCalendarSubscription,revokeCalendarSubscription,serveCalendar } from './calendar.js';
 import { attachPage,cleanupOrphans,validSignature,ensureStoredOriginal } from './upload.js';
 import { validateOfficeBytes } from '../web/src/document-text.js';
@@ -305,13 +306,13 @@ async function analyzeStored(env,doc,force=false,sourceUpdate=null){
   return {cached:false,result};
 }
 
-async function analyzeIfEnabled(env,doc,ctx){
+async function analyzeIfEnabled(env,doc,ctx,requestOrigin='import'){
   try{
-    const result=await enqueueDocumentAi(env,doc);
+    const result=await enqueueDocumentAi(env,doc,{requestOrigin});
     // Workers AI generation may take longer than the HTTP waitUntil 30-second window.
     // Queue it for the scheduled handler instead; keep fast, explicitly bounded Gemini immediate.
     if(result.ai_status==='queued'&&doc.ai_provider==='gemini'&&ctx?.waitUntil)
-      ctx.waitUntil(processDocumentAiJob(env,doc.id));
+      ctx.waitUntil(processDocumentAiJob(env,doc.id,ctx));
     return result;
   }catch{return {ai_status:'failed_safe'};}
 }
@@ -1001,7 +1002,7 @@ ELSE 'unreviewed' END review_status,
       const doc=await ownedDocument(env.DB,id,p,'active');
       const body=await readJson(request,900);
       if(body.confirm!==true)bad('请确认对当前文书执行所选 AI 分析','AI_CONFIRM_REQUIRED',409);
-      const result=await analyzeIfEnabled(env,doc,ctx);
+      const result=await analyzeIfEnabled(env,doc,ctx,'manual');
       return json({ok:true,...result});
     }
     if(method==='PATCH'&&rest==='ai-provider'){
@@ -1290,13 +1291,6 @@ export default {
     }
   },
   async scheduled(controller,env,ctx){
-    ctx.waitUntil(runDueDocumentAiJobs(env));
-    // One daily bounded retention pass, not an extra Cron or per-request D1 write.
-    const now=new Date();
-    if(now.getUTCHours()===0&&now.getUTCMinutes()<5&&env.DB?.prepare){
-      const cutoff=new Date(now.getTime()-60*60*1000).toISOString();
-      ctx.waitUntil(env.DB.prepare(`DELETE FROM homeflow_oauth_pending
-        WHERE expires_at<? AND status IN ('consumed','failed','pending')`).bind(cutoff).run());
-    }
+    ctx.waitUntil(runDocumentAiScheduled(controller,env,ctx));
   }
 };

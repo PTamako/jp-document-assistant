@@ -2,6 +2,7 @@ import {hashString,randomToken,isoNow} from './security.js';
 import {GEMINI_MODEL,reserveGeminiRequest} from './gemini-budget.js';
 import {resolveJapaneseReading} from '../shared/japanese-readings.js';
 import {readJson} from './http.js';
+import {startAiAttempt,finishAiAttempt,reportedAiUsage} from './ai-diagnostics.js';
 
 const CF_MODEL='@cf/qwen/qwen3.8-27b';
 // Flash-Lite favors short structured documents; minimal thinking limits time and token use.
@@ -196,11 +197,12 @@ export function classifyGeminiTransportError(error){
  const name=String(error?.name||'');
  return name==='TimeoutError'||name==='AbortError'?'gemini_timeout':'gemini_network_error';
 }
-async function generate(env,provider,source){
+async function generate(env,provider,source,diagnostic){
  const content=prompt(source);
  if(provider==='cloudflare'){
   const r=await env.AI.run(CF_MODEL,{messages:[{role:'system',content:'谨慎解释日本文书，只输出有效JSON对象。'},{role:'user',content}],
    ...cloudflareGenerationConfig()});
+  if(diagnostic)diagnostic.usage=reportedAiUsage(r,provider);
   return extractCloudflareResponseText(r);
  }
  let response;
@@ -228,6 +230,7 @@ async function generate(env,provider,source){
   const category=classifyGeminiTransportError(error);
   throw Error(category==='gemini_timeout'?'gemini_timeout':'gemini_invalid_response');
  }
+ if(diagnostic)diagnostic.usage=reportedAiUsage(body,provider);
  return extractGeminiResponseText(body);
 }
 async function addStudyCandidates(env,doc,result){
@@ -273,7 +276,7 @@ async function persistDerivedSuggestions(env,doc,result,status){
  try{added_fields=await addGroundedFieldSuggestions(env,doc,result);}catch{derived_pending=true;}
  return {ai_status:status,result,added_fields,derived_pending};
 }
-export async function analyzeDocumentAi(env,doc,{sensitive=false}={}){
+export async function analyzeDocumentAi(env,doc,{sensitive=false,diagnostics=null}={}){
  const provider=doc.ai_provider||'none';
  if(provider==='none')return {ai_status:'rules_only'};
  if(!doc.extracted_text_ja)return {ai_status:'awaiting_text'};
@@ -322,7 +325,13 @@ export async function analyzeDocumentAi(env,doc,{sensitive=false}={}){
  // over its replacement. Fence all terminal writes with the claim timestamp.
  const claimWhere="document_id=? AND provider=? AND source_sha=? AND model_id=? AND prompt_version=? AND updated_at=? AND state='pending'";
  const claimArgs=[doc.id,provider,sourceHash,model,PROMPT,now];
- const failClaim=(code)=>run(env.DB,`UPDATE document_ai_analyses SET state='failed',result_json=?,updated_at=? WHERE ${claimWhere}`,JSON.stringify({failure_code:code}),isoNow(),...claimArgs);
+ const jobFence=diagnostics?.job_started_at?` AND EXISTS (SELECT 1 FROM document_ai_jobs j
+   WHERE j.document_id=? AND j.provider=? AND j.source_sha=? AND j.diagnostic_request_id=?
+     AND j.attempts=? AND j.started_at=?)`:'';
+ const fenceArgs=jobFence?[doc.id,provider,sourceHash,diagnostics.request_id,diagnostics.attempt,diagnostics.job_started_at]:[];
+ const sourceVersion=Number.isSafeInteger(doc.version)?doc.version:null;
+ const failClaim=(code)=>run(env.DB,`UPDATE document_ai_analyses SET state='failed',result_json=?,updated_at=? WHERE ${claimWhere}${jobFence}`,
+   JSON.stringify({failure_code:code}),isoNow(),...claimArgs,...fenceArgs);
  // Gemini daily quota belongs to the Google project's Pacific calendar day;
  // both household members share the same atomic D1 counter.
  if(provider==='gemini'){
@@ -348,6 +357,9 @@ export async function analyzeDocumentAi(env,doc,{sensitive=false}={}){
    return {ai_status:'budget_exhausted'};
   }
  }
+ const diagnostic=await startAiAttempt(env.DB,diagnostics,provider,model);
+ if(diagnostics)diagnostics.record=diagnostic;
+ let outcome={status:'failed',failure_code:'provider_failed'};
  try{
   // Queueing, D1 quota reservation and source edits can interleave across devices.
   // Recheck the current owner and per-document choice immediately before sending
@@ -355,26 +367,50 @@ export async function analyzeDocumentAi(env,doc,{sensitive=false}={}){
   const authorized=await first(env.DB,`SELECT d.id FROM documents d JOIN users u ON u.id=d.owner_id
     WHERE d.id=? AND d.lifecycle='active' AND u.status='active'
       AND d.ai_provider=? AND d.extracted_text_ja=?
-      AND (?!='gemini' OR (d.ai_consent_at IS NOT NULL AND d.ai_consent_at=?))`,
-    doc.id,provider,source,provider,doc.ai_consent_at||null);
-  if(!authorized){await failClaim('stale_document');return {ai_status:'stale_document'};}
-  const result=normalizeAiAnalysis(await generate(env,provider,source),source);
+      AND (?!='gemini' OR (d.ai_consent_at IS NOT NULL AND d.ai_consent_at=?))
+      AND (? IS NULL OR d.version=?)`,
+    doc.id,provider,source,provider,doc.ai_consent_at||null,sourceVersion,sourceVersion);
+  if(!authorized){outcome={status:'not_dispatched',failure_code:'stale_document'};await failClaim('stale_document');return {ai_status:'stale_document'};}
+  if(diagnostics?.timed_out){
+   outcome={status:'not_dispatched',failure_code:'cloudflare_timeout'};
+   return {ai_status:'cloudflare_timeout'};
+  }
+  if(diagnostic){diagnostic.dispatched=true;diagnostic.dispatched_ms=Date.now();}
+  let generated;
+  try{generated=await generate(env,provider,source,diagnostic);}
+  finally{if(diagnostic)diagnostic.provider_finished_ms=Date.now();}
+  const result=normalizeAiAnalysis(generated,source);
   if(!result)throw Error(provider==='gemini'?'gemini_invalid_json':'cloudflare_invalid_json');
-  const current=await first(env.DB,"SELECT extracted_text_ja,ai_provider,lifecycle FROM documents WHERE id=?",doc.id);
+  const current=await first(env.DB,"SELECT extracted_text_ja,ai_provider,lifecycle,version FROM documents WHERE id=?",doc.id);
   if(!current||current.lifecycle!=='active'||current.ai_provider!==provider||
-     await hashString(current.extracted_text_ja||'')!==sourceHash)return {ai_status:'stale_document'};
-  const saved=await run(env.DB,`UPDATE document_ai_analyses SET state='success',result_json=?,updated_at=? WHERE ${claimWhere}
-    AND EXISTS (SELECT 1 FROM documents d WHERE d.id=? AND d.lifecycle='active' AND d.ai_provider=? AND d.extracted_text_ja=?)`,
-    JSON.stringify(result),isoNow(),...claimArgs,doc.id,provider,source);
-  if(saved.meta?.changes!==1)return {ai_status:'stale_document'};
+     (sourceVersion!==null&&current.version!==sourceVersion)||
+     await hashString(current.extracted_text_ja||'')!==sourceHash){
+    outcome={status:'superseded',failure_code:'stale_document'};return {ai_status:'stale_document'};
+  }
+  // A timeout is an uncertain outcome, not permission to discard a valid late
+  // reply or overwrite a newer request. Keep the original timestamp AND job
+  // request/attempt fence; changes to source version, consent or owner block it.
+  const successWhere="document_id=? AND provider=? AND source_sha=? AND model_id=? AND prompt_version=? AND updated_at=? AND (state='pending' OR (provider='cloudflare' AND state='failed' AND json_extract(result_json,'$.failure_code')='cloudflare_timeout'))";
+  const saved=await run(env.DB,`UPDATE document_ai_analyses SET state='success',result_json=?,updated_at=? WHERE ${successWhere}${jobFence}
+    AND EXISTS (SELECT 1 FROM documents d JOIN users u ON u.id=d.owner_id
+      WHERE d.id=? AND d.lifecycle='active' AND u.status='active' AND d.ai_provider=? AND d.extracted_text_ja=?
+        AND (? IS NULL OR d.version=?)
+        AND (?!='gemini' OR (d.ai_consent_at IS NOT NULL AND d.ai_consent_at=?)))`,
+    JSON.stringify(result),isoNow(),...claimArgs,...fenceArgs,doc.id,provider,source,
+    sourceVersion,sourceVersion,provider,doc.ai_consent_at||null);
+  if(saved.meta?.changes!==1){outcome={status:'superseded',failure_code:'claim_replaced'};return {ai_status:'stale_document'};}
+  outcome={status:'success'};
   return persistDerivedSuggestions(env,doc,result,'success');
  }catch(error){
   const message=String(error?.message||'');
   const failureCode=provider==='gemini'&&/^gemini_[a-z_]+$/.test(message)?message:
    provider==='cloudflare'?classifyCloudflareError(error):'provider_failed';
+  outcome={status:'failed',failure_code:failureCode};
   // Persist only the safe error category, so a PWA reopen can show what failed.
   await failClaim(failureCode);
   return {ai_status:failureCode};
+ }finally{
+  await finishAiAttempt(env.DB,diagnostic,outcome);
  }
 }
 export async function getDocumentAiCache(db,doc){
