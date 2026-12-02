@@ -47,9 +47,9 @@ test('approved production Wrangler only targets dedicated D1/R2 and excludes pre
  assert.equal(wrangler.vars?.OCR_CALLS_PER_USER_DAY,'5');
  assert.equal(wrangler.vars?.OCR_APP_UTC_DAILY_LIMIT,'5');
  assert.equal(wrangler.vars?.OCR_SPACE_APP_UTC_DAILY_LIMIT,'20');
- assert.equal(wrangler.vars?.DOCUMENT_TASK_EXECUTION_ENABLED,'true');
+ assert.equal(wrangler.vars?.DOCUMENT_TASK_EXECUTION_ENABLED,'false'); // Retired personal approval; signed direct sync remains available.
  assert.equal(wrangler.vars?.DOCUMENT_ACCOUNT_VERIFY_ENABLED,'true');
- assert.equal(wrangler.vars?.DOCUMENT_STUDY_EXECUTION_ENABLED,'true');
+ assert.equal(wrangler.vars?.DOCUMENT_STUDY_EXECUTION_ENABLED,'false'); // Retired personal approval; signed direct sync remains available.
  assert.equal(wrangler.workers_dev,true); // Approved ONLY for the one live Worker. No preview.
  assert.equal(wrangler.preview_urls,false);
  assert.equal(wrangler.observability?.enabled,true);
