@@ -55,7 +55,7 @@ test('Workers AI background jobs are claimed by the five-minute Cron and capped'
  const config=readFileSync(new URL('../wrangler.jsonc',import.meta.url),'utf8');
  assert.match(entry,/result\.ai_status==='queued'&&doc\.ai_provider==='gemini'&&ctx\?\.waitUntil/);
  assert.match(jobs,/const WORKERS_AI_TIMEOUT_MS=100000/);
- assert.match(jobs,/boundedAnalysis\(env,doc,job\.provider\)/);
+ assert.match(jobs,/boundedAnalysis\(env,doc,job\.provider,/);
  assert.match(jobs,/failure_code:status/);
  assert.match(config,/"crons": \["\*\/5 \* \* \* \*"\]/);
 });

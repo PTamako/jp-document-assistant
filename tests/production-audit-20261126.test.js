@@ -24,7 +24,7 @@ test('old AI tasks cannot finish a replacement job or mark another provider fail
  assert.match(jobs,/j\.state='running' AND j\.attempts=\? AND j\.started_at=\?/);
  const ai=read('worker/intelligence.js');
  assert.match(ai,/claimWhere="document_id=\? AND provider=\? AND source_sha=\? AND model_id=\? AND prompt_version=\? AND updated_at=\? AND state='pending'"/);
- assert.match(ai,/if\(saved\.meta\?\.changes!==1\)return \{ai_status:'stale_document'\}/);
+ assert.match(ai,/if\(saved\.meta\?\.changes!==1\)\{outcome=\{status:'superseded',failure_code:'claim_replaced'\};return \{ai_status:'stale_document'\};\}/);
 });
 test('derived suggestion failures cannot erase a successful inference',()=>{
  const s=read('worker/intelligence.js');

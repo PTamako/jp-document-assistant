@@ -165,5 +165,6 @@ test('production identity and approval safeguards stay enabled and legacy UI is 
  assert.match(task,/DOCUMENT_TASK_EXECUTION_ENABLED==='true'/);
  assert.match(study,/STUDY_DOCUMENT_EXECUTION_SERVICE\?\.fetch/);
  assert.match(sso,/verifyHomeFlowSession/);
- assert.match(worker,/DELETE FROM homeflow_oauth_pending/);
+ assert.match(worker,/runDocumentAiScheduled\(controller,env,ctx\)/);
+ assert.match(read('worker/ai-scheduled.js'),/DELETE FROM homeflow_oauth_pending/);
 });

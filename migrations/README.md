@@ -1,5 +1,28 @@
 # D1 migrations (initial schema for a NEW standalone application)
 
+## 0029: bounded AI and Cron diagnostics (2026-12-02)
+
+`0029_ai_diagnostics.sql` follows `0028_document_translation_jobs.sql`. It adds
+four nullable/defaulted diagnostic columns to existing AI jobs and two operational
+tables in **the existing document-assistant D1 only**. It does not modify user
+documents, existing analysis results, provider quotas, R2 or Cron configuration.
+Check the live schema and migration ledger and capture a Time Travel bookmark
+before applying this migration once; deploy the matching Worker afterwards.
+The old Worker remains compatible with the additive schema during rollout.
+
+`ai_inference_attempts` contains generated opaque correlation IDs, fixed model
+names, request/retry origins, attempt number, safe result categories, durations
+and provider-reported token counts. It contains no document/user identifier,
+source hash, prompt, response, document text or raw provider error. Records expire
+after 30 days. `ai_cron_daily` stores one row per UTC day with arrival, completion
+and caught-failure masks for the existing five-minute schedule; 30 UTC dates are
+retained. Missing bits are missing evidence, not proof of an execution failure.
+
+See [AI operations and rollout](../docs/ai-operations-20261202.md) for exact
+read-only weekly queries, bounded write overhead and late-success fencing.
+
+## Historical migration notes
+
 Order: `0001_init.sql`, `0002_indexes.sql`, `0003_password_auth.sql`, `0004_organize.sql`, `0005_single_household.sql`, `0006_document_version.sql`, `0007_ocr_attempts.sql`, `0008_bridge_fingerprint.sql`, `0009_calendar_subscriptions.sql`, `0010_ocr_utc_budget.sql`, `0011_document_ai_provider.sql`, `0012_document_ai_analysis.sql`, `0013_google_oauth_grants.sql`, `0014_google_browser_redirect.sql`, `0015_ocr_space_utc_budget.sql`, `0016_gemini_daily_budget.sql`, `0017_google_oauth_callback_error.sql`. These are additive migrations, **not** migrations for the three existing apps. Execute locally in SQLite (or `wrangler d1 execute --local` only after creating a local database) before any production proposal. Do not run against HomeFlow, 家計簿 or 知学 databases, and do not create preview Cloudflare resources.
 
 **Production safety:** The SQL is tested against local `sqlite3`, **not yet against real D1**. Do not auto-run on production; confirm a backup, current schema, and a production migration plan, and get approval. App-level logic must enforce exactly two users, permissions, imports, 2-phase R2 cleanup, idempotency, and transactional CAS updates. The SQLite trigger additionally blocks a third non-left account in the same household.
