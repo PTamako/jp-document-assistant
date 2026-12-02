@@ -3,6 +3,7 @@
 // private text are put into browser bundles, R2, third-party fallbacks, or logs.
 import {hashString,hmacHex,isoNow,randomToken} from './security.js';
 import {json,readJson,bad} from './http.js';
+import {fetchBoundedJson} from './outbound-response.js';
 
 export const MAX_TRANSLATION_CHARS=8000;
 export const MAX_CHUNK_CHARS=1150;
@@ -89,21 +90,34 @@ async function fromZhixue(chunk,env){
  if(typeof service?.fetch!=='function'||typeof secret!=='string'||secret.length<32)
   throw Object.assign(new Error('知学联动服务未配置'),{code:'NOT_CONFIGURED',status:503});
  const body={source:'jp-document-assistant',operation:'translate_chunk',
-  source_language:'ja',target_language:'zh-CN',text:chunk};
+  source_language:'ja',target_language:'zh-CN',text:chunk,
+  // Signed uniqueness distinguishes legitimate identical chunks dispatched in
+  // the same millisecond. Existing receivers ignore this optional field; the
+  // timestamp format and HMAC over the exact raw body remain unchanged.
+  request_id:crypto.randomUUID()};
  const raw=JSON.stringify(body),stamp=String(Date.now());
  const signature=await hmacHex(secret,stamp+'\n'+raw);
- let response;
+ let response,data;
  try{
-  response=await service.fetch(new Request(ENDPOINT,{method:'POST',headers:{
+  ({response,data}=await fetchBoundedJson(service.fetch.bind(service),new Request(ENDPOINT,{method:'POST',headers:{
    'Content-Type':'application/json; charset=utf-8',
    'X-DA-Timestamp':stamp,'X-DA-Signature':signature,
-  },body:raw,redirect:'manual',signal:typeof AbortSignal.timeout==='function'?AbortSignal.timeout(16000):undefined}));
- }catch{
-  throw Object.assign(new Error('知学翻译连接失败'),{code:'PROVIDER_NETWORK',status:503});
+  },body:raw,redirect:'manual'}),{timeoutMs:16000,maxBytes:64000}));
+ }catch(error){
+  const network=error?.stage==='fetch';
+  throw Object.assign(new Error(network?'知学翻译连接失败':'Google 免费翻译暂不可用'),{
+    code:network?'PROVIDER_NETWORK':'PROVIDER_UNAVAILABLE',status:503});
  }
- const data=await readJson(response,64000).catch(()=>null);
  if(!response.ok||data?.ok!==true||typeof data.translation!=='string'||!data.translation.trim()){
   const remote=String(data?.error||'translation_unavailable');
+  // Safety denials are not an invitation to re-sign or retry automatically.
+  // Preserve their safe identity while never exposing arbitrary remote text.
+  if(remote==='document_translation_replay')
+   throw Object.assign(new Error('此翻译请求已发送，未重复调用；请核对结果后再主动重试'),{
+    code:'DOCUMENT_TRANSLATION_REPLAY',status:409});
+  if(remote==='document_translation_guard_unavailable')
+   throw Object.assign(new Error('知学翻译安全校验暂不可用，未继续调用'),{
+    code:'DOCUMENT_TRANSLATION_GUARD_UNAVAILABLE',status:503});
   const code=remote==='translator_not_configured'?'NOT_CONFIGURED':'PROVIDER_UNAVAILABLE';
   throw Object.assign(new Error(messageByRemoteError[remote]||'Google 免费翻译暂不可用'),{
    code,status:503});
@@ -166,8 +180,13 @@ export async function handleDocumentTranslation(request,env,doc){
          WHERE j.document_id=d.id AND j.claim_id=? AND j.state='running')`)
     .bind(doc.id,doc.owner_id,doc.extracted_text_ja,claimId).first();
    if(!current)throw Object.assign(new Error('文书或账号状态已变化，已停止后续翻译'),{code:'SOURCE_CHANGED',status:409});
-   const segment=await Promise.all(chunks.slice(i,i+2).map(c=>fromZhixue(c,env)));
-   for(let j=0;j<segment.length;j++)translated[i+j]=segment[j];
+   // Keep the durable lease until every request already dispatched in this
+   // batch has completed or reached its bounded deadline. An early failure
+   // must not let another device start a new job over an outstanding sibling.
+   const segment=await Promise.allSettled(chunks.slice(i,i+2).map(c=>fromZhixue(c,env)));
+   const failed=segment.find(result=>result.status==='rejected');
+   if(failed)throw failed.reason;
+   for(let j=0;j<segment.length;j++)translated[i+j]=segment[j].value;
   }
  }catch(e){
   // The explicit call has finished in an error; another explicit click may retry.
@@ -176,7 +195,8 @@ export async function handleDocumentTranslation(request,env,doc){
   // Provider outages cannot commit partial translations to D1.
   // Never return raw provider exceptions, text, or secret-bearing URLs.
   return status(e?.code||'PROVIDER_UNAVAILABLE',
-    ['NOT_CONFIGURED','PROVIDER_NETWORK','PROVIDER_UNAVAILABLE','SOURCE_CHANGED'].includes(e?.code)?
+    ['NOT_CONFIGURED','PROVIDER_NETWORK','PROVIDER_UNAVAILABLE','SOURCE_CHANGED',
+     'DOCUMENT_TRANSLATION_REPLAY','DOCUMENT_TRANSLATION_GUARD_UNAVAILABLE'].includes(e?.code)?
       e.message:'Google 免费翻译暂不可用',e?.status||503);
  }
  const result=translated.join('\n');
