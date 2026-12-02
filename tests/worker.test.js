@@ -3542,3 +3542,121 @@ test('actual SVF layout with reversed gas PDF rows recovers all fields and candi
  for(const f of old.fields)assert.equal((await getDoc()).fields.find(x=>x.field_key===f.field_key).id,f.id);
  assert.equal(Number(env.DB.sql.prepare('SELECT COUNT(*) n FROM integration_links').get().n),0);
 });
+
+function documentSnapshot(env,id){
+  return {
+    document:env.DB.sql.prepare('SELECT * FROM documents WHERE id=?').get(id),
+    fields:env.DB.sql.prepare('SELECT * FROM document_fields WHERE document_id=? ORDER BY id').all(id),
+    candidates:env.DB.sql.prepare('SELECT * FROM action_candidates WHERE document_id=? ORDER BY id').all(id)
+  };
+}
+async function sourceFixture(){
+  const env=makeEnv(),owner=await boot(env);
+  const imported=await req(env,'/api/documents/import/text',{method:'POST',...auth(owner),
+    data:{text:'電気料金のお知らせ\n請求金額 1,200円\n支払期限 2099年12月31日',source_type:'text',retention:'summary'}});
+  assert.equal(imported.response.status,201,JSON.stringify(imported.data));
+  const id=imported.data.document_id;
+  assert.ok(documentSnapshot(env,id).fields.length>0);
+  return {env,owner,id};
+}
+
+test('file import rejects a truncated PNG signature before writing R2 or metadata',async()=>{
+  const env=makeEnv(),owner=await boot(env),form=new FormData();
+  form.append('file',new File([new Uint8Array([137])],'truncated.png',{type:'image/png'}));
+  form.append('retention','original');
+  const result=await req(env,'/api/documents/import/file',{method:'POST',...auth(owner),form});
+  assert.equal(result.response.status,415);
+  assert.equal(result.data.code,'INVALID_FILE');
+  assert.equal(env._blobs.size,0);
+  assert.equal(env.DB.sql.prepare('SELECT COUNT(*) n FROM storage_objects').get().n,0);
+});
+
+test('UTF-8 byte limits preserve supported long Japanese text imports and edits',async()=>{
+  const env=makeEnv(),owner=await boot(env);
+  const imported=await req(env,'/api/documents/import/text',{method:'POST',...auth(owner),
+    data:{text:'日本語'.repeat(17000),source_type:'text',retention:'summary'}});
+  assert.equal(imported.response.status,201,JSON.stringify(imported.data));
+  const id=imported.data.document_id;
+  const edited=await req(env,`/api/documents/${id}/source-text`,{method:'PATCH',...auth(owner),
+    data:{text:'お知らせ'.repeat(13000),confirm_reset_review:true}});
+  assert.equal(edited.response.status,200,JSON.stringify(edited.data));
+  assert.equal(documentSnapshot(env,id).document.extracted_text_ja,'お知らせ'.repeat(13000));
+});
+
+test('source edits blocked by approval history preserve the original, reviewed fields and candidate IDs',async()=>{
+  const {env,owner,id}=await sourceFixture(),state=documentSnapshot(env,id);
+  const now=new Date().toISOString(),candidate=state.candidates.find(x=>x.candidate_kind==='finance');
+  assert.ok(candidate);
+  env.DB.sql.prepare("INSERT INTO homeflow_identity_links(homeflow_user_id,homeflow_household_id,local_user_id,verified_at) VALUES(?,?,?,?)")
+    .run('hf-owner','hf-family',owner.user.id,now);
+  env.DB.sql.prepare(`INSERT INTO document_member_sync_intents(candidate_id,document_id,local_user_id,
+    homeflow_user_id,homeflow_household_id,target_app,candidate_kind,document_version,candidate_updated_at,
+    payload_sha256,payload_cipher,payload_iv,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+    .run(candidate.id,id,owner.user.id,'hf-owner','hf-family','kakebo','finance',state.document.version,candidate.updated_at,'a'.repeat(64),'cipher','iv',now,now);
+  env.DB.sql.prepare("UPDATE document_fields SET review_state='confirmed' WHERE document_id=?").run(id);
+  const before=documentSnapshot(env,id);
+  const result=await req(env,`/api/documents/${id}/source-text`,{method:'PATCH',...auth(owner),
+    data:{text:'新しいお知らせ 9,000円',confirm_reset_review:true}});
+  assert.equal(result.response.status,409);
+  assert.equal(result.data.code,'APPROVAL_HISTORY_LOCKED');
+  assert.deepEqual(documentSnapshot(env,id),before);
+});
+
+for(const route of ['source-text','reinterpret'])test(`${route} loses a concurrent source edit without overwriting the winner`,async()=>{
+  const {env,owner,id}=await sourceFixture(),originalBatch=env.DB.batch.bind(env.DB);
+  let armed=true,winner;
+  env.DB.batch=async statements=>{
+    if(armed){
+      armed=false;
+      const concurrent=await req(env,`/api/documents/${id}/source-text`,{method:'PATCH',...auth(owner),
+        data:{text:'ガス料金のお知らせ\n請求金額 4,500円\n支払期限 2099年10月20日',confirm_reset_review:true}});
+      assert.equal(concurrent.response.status,200,JSON.stringify(concurrent.data));
+      winner=documentSnapshot(env,id);
+    }
+    return originalBatch(statements);
+  };
+  const result=await req(env,`/api/documents/${id}/${route}`,{method:route==='source-text'?'PATCH':'POST',...auth(owner),
+    data:route==='source-text'?{text:'古い編集内容の通知',confirm_reset_review:true}:{}});
+  assert.equal(result.response.status,409,JSON.stringify(result.data));
+  assert.equal(result.data.code,'VERSION_CONFLICT');
+  assert.ok(winner);
+  assert.deepEqual(documentSnapshot(env,id),winner);
+});
+
+test('source rebuild rechecks integration attempts inside the write transaction',async()=>{
+  const {env,owner,id}=await sourceFixture(),before=documentSnapshot(env,id);
+  const candidate=before.candidates.find(x=>x.candidate_kind==='finance'),originalBatch=env.DB.batch.bind(env.DB);
+  let armed=true;
+  env.DB.batch=async statements=>{
+    if(armed){
+      armed=false;
+      env.DB.sql.prepare(`INSERT INTO integration_links(id,candidate_id,target,idempotency_key,state,attempt_count,updated_at)
+        VALUES(?,?,'kakebo',?,'sending',1,?)`).run('race-link',candidate.id,'race-idempotency',new Date().toISOString());
+    }
+    return originalBatch(statements);
+  };
+  const result=await req(env,`/api/documents/${id}/source-text`,{method:'PATCH',...auth(owner),
+    data:{text:'差し替え通知',confirm_reset_review:true}});
+  assert.equal(result.response.status,409,JSON.stringify(result.data));
+  assert.equal(result.data.code,'VERSION_CONFLICT');
+  assert.deepEqual(documentSnapshot(env,id),before);
+  assert.equal(env.DB.sql.prepare('SELECT attempt_count FROM integration_links WHERE id=?').get('race-link').attempt_count,1);
+});
+
+test('source rebuild rolls back all changes if derived fields fail to persist',async()=>{
+  const {env,owner,id}=await sourceFixture(),before=documentSnapshot(env,id);
+  env.DB.sql.exec("CREATE TEMP TRIGGER fail_field_insert BEFORE INSERT ON document_fields BEGIN SELECT RAISE(ABORT,'synthetic failure'); END");
+  const result=await req(env,`/api/documents/${id}/source-text`,{method:'PATCH',...auth(owner),
+    data:{text:'電気料金\n請求金額 2,500円\n支払期限 2099年10月20日',confirm_reset_review:true}});
+  assert.equal(result.response.status,500);
+  assert.deepEqual(documentSnapshot(env,id),before);
+});
+
+test('stale editor versions are rejected without losing fields',async()=>{
+  const {env,owner,id}=await sourceFixture(),before=documentSnapshot(env,id);
+  const result=await req(env,`/api/documents/${id}/source-text`,{method:'PATCH',...auth(owner),
+    data:{text:'古い画面からの変更',version:before.document.version-1,confirm_reset_review:true}});
+  assert.equal(result.response.status,409);
+  assert.equal(result.data.code,'VERSION_CONFLICT');
+  assert.deepEqual(documentSnapshot(env,id),before);
+});

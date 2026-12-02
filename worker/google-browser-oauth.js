@@ -24,6 +24,7 @@ const GOOGLE_ERRORS=Object.freeze({
  GOOGLE_EMAIL_UNVERIFIED:'Google 没有返回有效账号邮箱',
  GOOGLE_REFRESH_MISSING:'Google 未返回长期授权，请重新连接',
  GOOGLE_STORAGE_FAILED:'保存授权失败，请检查数据库',
+ GOOGLE_AUTHORIZATION_CANCELLED:'该次授权已取消或过期，请返回文书助手重新连接',
  GOOGLE_NOT_CONFIGURED:'服务器 Google 密钥未配置完整',
  GOOGLE_CALLBACK_FAILED:'Google 回调处理失败'
 });
@@ -97,6 +98,62 @@ async function tokenRequest(env,payload){
 async function grantFor(env,uid,service){
  return dbFirst(env.DB,'SELECT * FROM google_oauth_grants WHERE user_id=? AND service=?',uid,service);
 }
+// Both browser callbacks and the legacy popup exchange use the same generation
+// fence. Disconnect or a newer authorization deletes this row, so a delayed
+// network response cannot reconnect an account after the user cancelled it.
+export async function beginGoogleAuthorization(env,uid,service,stateHash,verifier,status='pending'){
+ const time=utc(),expires=new Date(Date.now()+10*60*1000).toISOString();
+ await env.DB.batch([
+   env.DB.prepare('DELETE FROM google_oauth_pending WHERE user_id=? AND (service=? OR expires_at<?)')
+     .bind(uid,service,time),
+   env.DB.prepare('INSERT INTO google_oauth_pending(state_hash,user_id,service,pkce_verifier,status,expires_at,created_at) VALUES(?,?,?,?,?,?,?)')
+     .bind(stateHash,uid,service,verifier,status,expires,time)
+ ]);
+}
+export async function saveGoogleAuthorization(env,{stateHash,userId,service,email,cipher,iv}){
+ const time=utc();
+ const result=await env.DB.batch([
+   env.DB.prepare(`INSERT INTO google_oauth_grants
+     (user_id,service,google_email,scope,refresh_cipher,refresh_iv,status,created_at,updated_at)
+     SELECT ?,?,?,?,?,?,'connected',?,? FROM google_oauth_pending p
+     JOIN users u ON u.id=p.user_id
+     WHERE p.state_hash=? AND p.user_id=? AND p.service=? AND p.status='processing'
+       AND p.expires_at>? AND u.status='active'
+     ON CONFLICT(user_id,service) DO UPDATE SET google_email=excluded.google_email,
+       scope=excluded.scope,refresh_cipher=excluded.refresh_cipher,refresh_iv=excluded.refresh_iv,
+       status='connected',updated_at=excluded.updated_at`)
+     .bind(userId,service,email,SCOPES[service],cipher,iv,time,time,stateHash,userId,service,time),
+   env.DB.prepare("UPDATE google_oauth_pending SET status='done',error_code=NULL WHERE state_hash=? AND status='processing' AND changes()=1")
+     .bind(stateHash)
+ ]);
+ if(result.some(row=>row.meta?.changes!==1))
+   bad('该次 Google 授权已取消或过期','GOOGLE_AUTHORIZATION_CANCELLED',409);
+}
+export async function disconnectGoogleGrant(env,uid,service){
+ const grant=await grantFor(env,uid,service);
+ // Google revocation affects every scope of this account/client, even when
+ // another local user connected the same Google account. Preserve those grants.
+ const sibling=grant?await dbFirst(env.DB,`SELECT 1 FROM google_oauth_grants
+   WHERE (user_id!=? OR service!=?) AND google_email=? AND status='connected' LIMIT 1`,
+   uid,service,grant.google_email):null;
+ await env.DB.batch([
+   env.DB.prepare('DELETE FROM google_oauth_pending WHERE user_id=? AND service=?').bind(uid,service),
+   env.DB.prepare('DELETE FROM google_oauth_grants WHERE user_id=? AND service=?').bind(uid,service)
+ ]);
+ let remotelyRevoked=false;
+ if(grant?.status==='connected'&&!sibling){
+   try{
+     const refresh=await decrypt(env,service,uid,grant);
+     const res=await googleFetch(env,'https://oauth2.googleapis.com/revoke',{
+       method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
+       body:new URLSearchParams({token:refresh}).toString()
+     });
+     remotelyRevoked=res.ok;
+   }catch{ /* Local disconnect is final; users can revoke in Google settings. */ }
+ }
+ return json({ok:true,connected:false,remotely_revoked:remotelyRevoked,
+   remote_revocation_skipped_to_protect_other_service:!!sibling});
+}
 async function getAccess(env,uid,service){
  const row=await grantFor(env,uid,service);
  if(!row||row.status!=='connected')bad('请先连接 Google '+service,'GOOGLE_NOT_CONNECTED',409);
@@ -111,8 +168,8 @@ async function getAccess(env,uid,service){
    return token.access_token;
  }catch(error){
    if(error?.code==='GOOGLE_INVALID_GRANT')
-     await dbRun(env.DB,"UPDATE google_oauth_grants SET status='reauth_required',updated_at=? WHERE user_id=? AND service=?",
-       utc(),uid,service);
+     await dbRun(env.DB,"UPDATE google_oauth_grants SET status='reauth_required',updated_at=? WHERE user_id=? AND service=? AND status='connected' AND refresh_cipher=? AND refresh_iv=?",
+       utc(),uid,service,row.refresh_cipher,row.refresh_iv);
    throw error;
  }
 }
@@ -191,11 +248,8 @@ export async function oauthCallback(request,env,url){
      bad('Google 未提供长期凭据，请重新授权','GOOGLE_REFRESH_MISSING',409);
    let stored=refresh?await encrypt(env,row.service,row.user_id,refresh):
      {body:old.refresh_cipher,iv:old.refresh_iv};
-   const time=utc();
-   await dbRun(env.DB,
-     "INSERT INTO google_oauth_grants(user_id,service,google_email,scope,refresh_cipher,refresh_iv,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,service) DO UPDATE SET google_email=excluded.google_email,scope=excluded.scope,refresh_cipher=excluded.refresh_cipher,refresh_iv=excluded.refresh_iv,status='connected',updated_at=excluded.updated_at",
-     row.user_id,row.service,email,SCOPES[row.service],stored.body,stored.iv,'connected',time,time);
-   await dbRun(env.DB,"UPDATE google_oauth_pending SET status='done',error_code=NULL WHERE state_hash=?",stateHash);
+   await saveGoogleAuthorization(env,{stateHash,userId:row.user_id,service:row.service,
+     email,cipher:stored.body,iv:stored.iv});
    return finishedPage(origin,true);
  }catch(error){
    // Never render/log/store Google error_description, authorization code,
@@ -203,7 +257,7 @@ export async function oauthCallback(request,env,url){
    const errorCode=failureCode(error)||
      (stage==='grant'?'GOOGLE_STORAGE_FAILED':
        stage==='profile'?'GOOGLE_PROFILE_FAILED':'GOOGLE_TOKEN_FAILED');
-   await dbRun(env.DB,"UPDATE google_oauth_pending SET status='failed',error_code=? WHERE state_hash=?",errorCode,stateHash);
+   await dbRun(env.DB,"UPDATE google_oauth_pending SET status='failed',error_code=? WHERE state_hash=? AND status='processing'",errorCode,stateHash);
    return finishedPage(origin,false,errorCode);
  }
 }
@@ -238,6 +292,13 @@ export async function handleBrowserGoogle(request,env,p,url){
      google_email:grant?.status==='connected'?grant.google_email:null,
      service,progress,progress_error:progressError});
  }
+ // Local credential removal must work even if a client/encryption key is
+ // temporarily unavailable. Remote revocation remains best-effort.
+ if(path==='/api/google/oauth/disconnect'&&method==='POST'){
+   const data=await readJson(request,1000);
+   if(!validService(data?.service))bad('Google 服务无效','GOOGLE_INVALID_SERVICE',400);
+   return disconnectGoogleGrant(env,p.user_id,data.service);
+ }
  if(!configured(env))bad('Google 长期授权尚未配置完成','GOOGLE_NOT_CONFIGURED',503);
  if(path==='/api/google/oauth/start'&&method==='POST'){
    const data=await readJson(request,1000);
@@ -245,14 +306,7 @@ export async function handleBrowserGoogle(request,env,p,url){
    const service=data.service,state=random(),verifier=random()+random();
    const challenge=b64(new Uint8Array(await crypto.subtle.digest('SHA-256',enc.encode(verifier))))
      .replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
-   const date=new Date(Date.now()+10*60*1000).toISOString();
-   // Do not keep a history of pending authorization attempts.
-   await dbRun(env.DB,
-     "DELETE FROM google_oauth_pending WHERE user_id=? AND (service=? OR expires_at<?)",
-     p.user_id,service,utc());
-   await dbRun(env.DB,
-     "INSERT INTO google_oauth_pending(state_hash,user_id,service,pkce_verifier,status,expires_at,created_at) VALUES(?,?,?,?,?,?,?)",
-     await digest(state),p.user_id,service,verifier,'pending',date,utc());
+   await beginGoogleAuthorization(env,p.user_id,service,await digest(state),verifier);
    const params=new URLSearchParams({
      client_id:env.GOOGLE_OAUTH_CLIENT_ID,
      response_type:'code',redirect_uri:callbackUri(url.origin),
@@ -260,31 +314,6 @@ export async function handleBrowserGoogle(request,env,p,url){
      state,code_challenge:challenge,code_challenge_method:'S256'
    });
    return json({ok:true,service,flow:state,authorization_url:BASE+'?'+params.toString()});
- }
- if(path==='/api/google/oauth/disconnect'&&method==='POST'){
-   const data=await readJson(request,1000);
-   if(!validService(data?.service))bad('Google 服务无效','GOOGLE_INVALID_SERVICE',400);
-   const grant=await grantFor(env,p.user_id,data.service);
-   // Revoking a Google OAuth grant can also invalidate another scope issued to
-   // the same Google account and client. Never break the user's other service.
-   const sibling=grant?await dbFirst(env.DB,`SELECT 1 FROM google_oauth_grants
-     WHERE user_id=? AND service!=? AND google_email=? AND status='connected' LIMIT 1`,
-     p.user_id,data.service,grant.google_email):null;
-   await dbRun(env.DB,'DELETE FROM google_oauth_grants WHERE user_id=? AND service=?',p.user_id,data.service);
-   await dbRun(env.DB,'DELETE FROM google_oauth_pending WHERE user_id=? AND service=?',p.user_id,data.service);
-   let remotelyRevoked=false;
-   if(grant?.status==='connected'&&!sibling){
-     try{
-       const refresh=await decrypt(env,data.service,p.user_id,grant);
-       const res=await googleFetch(env,'https://oauth2.googleapis.com/revoke',{
-         method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},
-         body:new URLSearchParams({token:refresh}).toString()
-       });
-       remotelyRevoked=res.ok;
-     }catch{ /* Local disconnect is final; users can revoke in Google settings. */ }
-   }
-   return json({ok:true,connected:false,remotely_revoked:remotelyRevoked,
-     remote_revocation_skipped_to_protect_other_service:!!sibling});
  }
  if(path==='/api/google/drive/files'&&method==='GET'){
    const token=await getAccess(env,p.user_id,'drive');

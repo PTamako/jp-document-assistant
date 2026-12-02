@@ -7,6 +7,10 @@ class FakeDb{
  constructor(){this.cache=new Map();this.budget=new Map();this.docs=new Map();this.jobs=new Map();}
  prepare(sql){const db=this;return {bind(...args){return {
   async first(){
+   if(sql.includes('SELECT d.id FROM documents d JOIN users')){
+    const [id,owner,original,claimId]=args,job=db.jobs.get(id);
+    return owner==='owner'&&db.docs.get(id)===original&&job?.claimId===claimId&&job?.state==='running'?{id}:null;
+   }
    if(sql.includes('FROM document_translations'))return db.cache.get(args[0])||null;
    if(sql.includes('FROM document_translation_daily_budget'))return db.budget.has(args[0])?{calls:db.budget.get(args[0])}:null;
    throw Error('unknown SQL read '+sql);
@@ -49,7 +53,7 @@ class FakeDb{
  };}};}
 }
 const secret='zhixue-bridge-secret-only-used-in-server-123';
-const doc={id:'doc1',lifecycle:'active',extracted_text_ja:'お支払いのご案内です。'};
+const doc={id:'doc1',owner_id:'owner',lifecycle:'active',extracted_text_ja:'お支払いのご案内です。'};
 const get=(id='doc1')=>new Request('https://app.test/api/documents/'+id+'/translation');
 const post=(body={confirm_google_translation:true})=>new Request('https://app.test/api/documents/doc1/translation',{
  method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
@@ -57,6 +61,7 @@ const create=()=>{const db=new FakeDb();db.docs.set('doc1',doc.extracted_text_ja
  const calls=[];
  const env={DB:db,ZHIXUE_BRIDGE_SECRET:secret,ZHIXUE_BRIDGE_SERVICE:{
   async fetch(request){
+   assert.equal(request.redirect,'manual');
    const body=await request.text();
    const stamp=request.headers.get('X-DA-Timestamp');
    const signature=createHmac('sha256',secret).update(stamp+'\n'+body).digest('hex');

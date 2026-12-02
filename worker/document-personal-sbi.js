@@ -2,7 +2,7 @@
 // broker purchase, create lots or a bank/card account. A private, signed target
 // journal is the only executor; the legacy owner-ledger bridge is never used.
 import {randomToken,hashString,isoNow} from './security.js';
-import {bad,readJson,json,failure} from './http.js';
+import {bad,readJson,readText,json,failure} from './http.js';
 import {inferSbiInvestmentKind} from '../shared/sbi-investment.js';
 const id=/^[a-f0-9]{32}$/i,hex=/^[a-f0-9]{64}$/i;
 const date=s=>typeof s==='string'&&/^20\d\d-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(s)&&
@@ -51,7 +51,7 @@ async function signedFetch(env,path,body){
     'x-approval-client':'jp-document-assistant','x-approval-timestamp':stamp,
     'x-approval-signature':sig},body:raw}));
  if(response.headers.has('location'))return {ok:false,status:503};
- const text=await response.text();if(text.length>2200)return {ok:false,status:503};
+ const text=await readText(response,8800);if(text.length>2200)return {ok:false,status:503};
  const value=JSON.parse(text);return {ok:response.ok,status:response.status,value};
 }
 export async function personalSbiReceiptStatus(env,p,idValue){
@@ -85,20 +85,27 @@ export async function commitPersonalSbiCandidate(request,env,p,item,checked){
  if(previous?.attempt_count>0&&!previous.request_fingerprint)
   return failure('PERSONAL_SBI_LEGACY_UNVERIFIED','旧联动状态未核对，未再次写入',409);
  const key=wire.idempotency_key,now=isoNow(),old=new Date(Date.now()-120000).toISOString();
+ const liveSource=`EXISTS(SELECT 1 FROM action_candidates c JOIN documents d ON d.id=c.document_id
+  WHERE c.id=? AND d.id=? AND d.owner_id=? AND d.lifecycle='active'
+    AND d.version=? AND c.updated_at=? AND c.payload_json=?)`;
+ const sourceArgs=[candidateId,item.document_id,p.user_id,item.document_version,item.updated_at,item.payload_json];
  if(!previous){
   await run(env.DB,'INSERT OR IGNORE INTO integration_links'+
    '(id,candidate_id,target,idempotency_key,state,request_fingerprint,updated_at) '+
-   'VALUES(?,?,\'kakebo\',?,\'pending\',?,?)',randomToken(16),candidateId,key,digest,now);
+   `SELECT ?,?,'kakebo',?,'pending',?,? WHERE ${liveSource}`,
+   randomToken(16),candidateId,key,digest,now,...sourceArgs);
  }
  const updated=await run(env.DB,'UPDATE integration_links SET state=\'sending\',updated_at=?,'+
   'attempt_count=attempt_count+1,request_fingerprint=COALESCE(request_fingerprint,?) '+
   'WHERE candidate_id=? AND target=\'kakebo\' AND idempotency_key=? '+
   'AND (request_fingerprint=? OR request_fingerprint IS NULL) '+
-  'AND (state IN (\'pending\',\'failed\') OR (state=\'sending\' AND updated_at<=?))',
-  now,digest,candidateId,key,digest,old);
+  `AND (state IN ('pending','failed') OR (state='sending' AND updated_at<=?)) AND ${liveSource}`,
+  now,digest,candidateId,key,digest,old,...sourceArgs);
  if(updated.meta?.changes!==1){
   const other=await get(env.DB,candidateId);
   if(other?.state==='synced')return json({ok:true,already_synced:true,remote_id:other.remote_id,target:'kakebo'});
+  if(!await env.DB.prepare(`SELECT 1 AS current WHERE ${liveSource}`).bind(...sourceArgs).first())
+   return failure('SOURCE_CHANGED','文书或核验字段已变化，请刷新后重新确认；没有发送联动',409);
   return failure('PERSONAL_SBI_SENDING','同一 SBI 资产转移正在核对，不会重复发送',409);
  }
  let res;

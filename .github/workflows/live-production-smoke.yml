@@ -45,6 +45,8 @@ jobs:
                 const response=await fetch(t.url,{method:t.method||'GET',body:t.body,signal:controller.signal,headers:{'Cache-Control':'no-store',...(t.body?{'Origin':new URL(t.url).origin,'Content-Type':'application/json'}:{})},redirect:'manual'});
                 actual=response.status;
                 const data=t.check?await response.json().catch(()=>null):null;
+                if(t.name==='jpda-health'&&data?.worker_version)
+                  console.log('Observed production Worker version: '+data.worker_version);
                 passed=response.status===t.status&&(!t.check||t.check(data));
                 if(passed)break;
               }catch(e){actual=e.name||'fetch_error'}

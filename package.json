@@ -23,6 +23,11 @@
     "wrangler": "^4.27.0",
     "yaml": "^2.8.2"
   },
+  "overrides": {
+    "miniflare": {
+      "ws": "8.23.0"
+    }
+  },
   "engines": {
     "node": ">=20.19"
   }

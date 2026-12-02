@@ -1,4 +1,4 @@
-import {json,failure,bad} from './http.js';
+import {json,failure,bad,readFormData} from './http.js';
 import {OCR_MODEL,normalizeOcrOutput} from './ocr.js';
 
 // Explicit one-page Workers AI OCR preview, without saving the source to R2.
@@ -30,7 +30,10 @@ export async function workersAiImportPreview(request,env,user){
   if(!/^multipart\/form-data;/i.test(request.headers.get('content-type')||''))
     bad('请提供单张扫描图片','INVALID_OCR_FORM',415);
   let form;
-  try{form=await request.formData();}catch{bad('无法读取扫描图片','INVALID_OCR_FORM',400);}
+  try{form=await readFormData(request,1150000);}catch(e){
+    if(e?.status===413)throw e;
+    bad('无法读取扫描图片','INVALID_OCR_FORM',400);
+  }
   if(form.get('confirm_workers_ai')!=='true')bad('请确认发送至 Cloudflare Workers AI','OCR_CONSENT_REQUIRED',409);
   const file=form.get('file');
   if(!(file instanceof Blob)||file.size<100||file.size>900*1024||file.type!=='image/jpeg')

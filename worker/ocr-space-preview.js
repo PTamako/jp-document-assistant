@@ -1,4 +1,4 @@
-import {json,failure,bad} from './http.js';
+import {json,failure,bad,readFormData} from './http.js';
 import {parseOcrSpaceResult} from './ocr-space.js';
 
 // Private documents are never uploaded to R2 by this route. Users explicitly
@@ -12,7 +12,10 @@ export async function ocrSpaceImportPreview(request,env,p){
   if(!/^multipart\/form-data;/i.test(request.headers.get('content-type')||''))
     bad('需要上传单张扫描页图片','INVALID_PREVIEW_TYPE',415);
   let form;
-  try{form=await request.formData();}catch{bad('无法读取扫描页图片','INVALID_PREVIEW',400);}
+  try{form=await readFormData(request,1150000);}catch(e){
+    if(e?.status===413)throw e;
+    bad('无法读取扫描页图片','INVALID_PREVIEW',400);
+  }
   if(form.get('confirm_ocr_space')!=='true'||form.get('confirm_private_upload')!=='true')
     bad('需要明确确认第三方上传；不会自动调用 OCR.space','OCR_CONSENT_REQUIRED',409);
   const file=form.get('file');

@@ -97,11 +97,11 @@ async function fromZhixue(chunk,env){
   response=await service.fetch(new Request(ENDPOINT,{method:'POST',headers:{
    'Content-Type':'application/json; charset=utf-8',
    'X-DA-Timestamp':stamp,'X-DA-Signature':signature,
-  },body:raw,signal:typeof AbortSignal.timeout==='function'?AbortSignal.timeout(16000):undefined}));
+  },body:raw,redirect:'manual',signal:typeof AbortSignal.timeout==='function'?AbortSignal.timeout(16000):undefined}));
  }catch{
   throw Object.assign(new Error('知学翻译连接失败'),{code:'PROVIDER_NETWORK',status:503});
  }
- const data=await response.json().catch(()=>null);
+ const data=await readJson(response,64000).catch(()=>null);
  if(!response.ok||data?.ok!==true||typeof data.translation!=='string'||!data.translation.trim()){
   const remote=String(data?.error||'translation_unavailable');
   const code=remote==='translator_not_configured'?'NOT_CONFIGURED':'PROVIDER_UNAVAILABLE';
@@ -160,6 +160,12 @@ export async function handleDocumentTranslation(request,env,doc){
  const translated=new Array(chunks.length);
  try{
   for(let i=0;i<chunks.length;i+=2){
+   const current=await env.DB.prepare(`SELECT d.id FROM documents d JOIN users u ON u.id=d.owner_id
+     WHERE d.id=? AND d.owner_id=? AND d.lifecycle='active' AND u.status='active'
+       AND d.extracted_text_ja=? AND EXISTS (SELECT 1 FROM document_translation_jobs j
+         WHERE j.document_id=d.id AND j.claim_id=? AND j.state='running')`)
+    .bind(doc.id,doc.owner_id,doc.extracted_text_ja,claimId).first();
+   if(!current)throw Object.assign(new Error('文书或账号状态已变化，已停止后续翻译'),{code:'SOURCE_CHANGED',status:409});
    const segment=await Promise.all(chunks.slice(i,i+2).map(c=>fromZhixue(c,env)));
    for(let j=0;j<segment.length;j++)translated[i+j]=segment[j];
   }
@@ -170,7 +176,7 @@ export async function handleDocumentTranslation(request,env,doc){
   // Provider outages cannot commit partial translations to D1.
   // Never return raw provider exceptions, text, or secret-bearing URLs.
   return status(e?.code||'PROVIDER_UNAVAILABLE',
-    ['NOT_CONFIGURED','PROVIDER_NETWORK','PROVIDER_UNAVAILABLE'].includes(e?.code)?
+    ['NOT_CONFIGURED','PROVIDER_NETWORK','PROVIDER_UNAVAILABLE','SOURCE_CHANGED'].includes(e?.code)?
       e.message:'Google 免费翻译暂不可用',e?.status||503);
  }
  const result=translated.join('\n');

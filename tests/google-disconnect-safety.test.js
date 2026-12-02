@@ -20,12 +20,13 @@ function db(records){
  const current=[...records];
  return {
   records:current,
+  async batch(statements){const results=[];for(const statement of statements)results.push(await statement.run());return results;},
   prepare(sql){return {bind(...args){return {
    async first(){
     if(sql.startsWith('SELECT * FROM google_oauth_grants'))
      return current.find(x=>x.user_id===args[0]&&x.service===args[1])||null;
     if(sql.includes('SELECT 1 FROM google_oauth_grants'))
-     return current.find(x=>x.user_id===args[0]&&x.service!==args[1]&&
+     return current.find(x=>(x.user_id!==args[0]||x.service!==args[1])&&
       x.google_email===args[2]&&x.status==='connected')?{found:1}:null;
     throw Error('Unexpected query '+sql);
    },

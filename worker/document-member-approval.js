@@ -3,7 +3,7 @@
 // is separately handled by signed, receipt-checked finance/task/study executors;
 // approval alone never authorizes claiming that a write has succeeded.
 import {randomToken,hashString,isoNow} from './security.js';
-import {json,bad,readJson,failure} from './http.js';
+import {json,bad,readJson,readText,failure} from './http.js';
 import {validatedPayload} from './bridge.js';
 import {documentIntentKeyReady,sealDocumentIntent,openDocumentIntent} from './document-intent-crypto.js';
 import {verifiedDocumentFinanceAccount} from './document-finance-account.js';
@@ -128,7 +128,7 @@ export async function documentMemberApprovalStatus(env,p,id){
      'X-Approval-Timestamp':stamp,'X-Approval-Signature':sig},
     body:raw
    }));
-  const answer=await response.text();
+  const answer=await readText(response,7200);
   if(answer.length>1800)throw Error('response too long');
   remote=JSON.parse(answer);
  }catch{
@@ -330,7 +330,7 @@ export async function requestDocumentMemberApproval(request,env,p,id){
      'X-Approval-Timestamp':stamp,'X-Approval-Signature':signature},
     body:raw
    }));
-  const rawReply=await response.text();
+  const rawReply=await readText(response,8800);
   if(rawReply.length>2200)throw Error('unverified reply');
   data=JSON.parse(rawReply);
  }catch{

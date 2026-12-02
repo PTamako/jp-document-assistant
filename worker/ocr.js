@@ -126,15 +126,23 @@ export async function ocrAttachment(request,env,p,id){
    if(!file)throw new Error('ORIGINAL_MISSING');
    const bytes=new Uint8Array(await file.arrayBuffer());
    if(bytes.length!==row.bytes||await shaHex(bytes)!==row.sha256)throw new Error('ORIGINAL_MISMATCH');
+   const authorized=await dbFirst(env.DB,`SELECT a.id FROM documents d JOIN users u ON u.id=d.owner_id
+     JOIN attachments a ON a.document_id=d.id JOIN storage_objects o ON o.id=a.object_id
+     WHERE d.id=? AND d.owner_id=? AND d.lifecycle='active' AND u.status='active'
+       AND a.id=? AND a.state='active' AND o.id=? AND o.state='ready' AND o.sha256=?`,
+     id,p.user_id,attachmentId,row.object_id,row.sha256);
+   if(!authorized)throw new Error('OCR_SOURCE_CHANGED');
    invoked=true;
    response=await env.AI.run(OCR_MODEL,{
      task:'query',image:`data:${row.mime};base64,${encoded(bytes)}`,
      question:'Transcribe all legible Japanese document text verbatim, preserving printed line breaks, dates and prices. For unreadable portions write [不明]. Do not invent any missing text.',
      reasoning:false,temperature:0,max_tokens:1500,stream:false
    });
- }catch{
+ }catch(error){
    await updateState(env.DB,p,row,'failed',null,null);
    await finishBudget(env,p,day,utcDay,invoked);
+   if(!invoked&&error?.message==='OCR_SOURCE_CHANGED')
+     return failure('SOURCE_CHANGED','文书、附件或账号状态已变化，未向模型发送原件',409);
    return failure(invoked?'OCR_PROVIDER_FAILED':'OCR_ORIGINAL_INVALID',
      invoked?'模型没有返回结果；未修改文书，已保存失败状态防止重复耗费。':'原图缺失或哈希校验失败，未调用模型。',503);
  }

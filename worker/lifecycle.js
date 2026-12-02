@@ -65,7 +65,15 @@ export async function attachmentRestore(env,p,documentId,attachmentId){
   return json({ok:true});
 }
 export async function attachmentDelete(env,p,documentId,attachmentId){
-  const a=await ownedAttachment(env,p,documentId,attachmentId);
+  const a=await ownedAttachment(env,p,documentId,attachmentId).catch(async error=>{
+    if(error.code==='NOT_FOUND'){
+      const tomb=await first(env.DB,`SELECT id FROM deletion_tombstones
+        WHERE owner_id=? AND target_type='attachment' AND target_id=?`,p.user_id,attachmentId);
+      if(tomb)return null;
+    }
+    throw error;
+  });
+  if(!a)return json({ok:true,already_deleted:true});
   // Only the original document owner can delete the attachment and its R2 object.
   if(a.object_id&&a.storage_owner_id!==a.owner_id)
     bad('附件原件归属异常，已停止删除','OBJECT_OWNER_MISMATCH',409);

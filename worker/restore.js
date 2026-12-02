@@ -1,6 +1,7 @@
-import { json, bad } from './http.js';
+import { json, bad, readFormData } from './http.js';
 import { randomToken,isoNow } from './security.js';
 import { validateOfficeBytes } from '../web/src/document-text.js';
+import { ensureStoredOriginal } from './upload.js';
 const first=(db,sql,...a)=>db.prepare(sql).bind(...a).first();
 const run=(db,sql,...a)=>db.prepare(sql).bind(...a).run();
 const batch=(db,rows)=>db.batch(rows.map(([sql,...a])=>db.prepare(sql).bind(...a)));
@@ -17,9 +18,9 @@ function fileSign(mime,b){
 }
 export async function restoreUpload(request,env,p,id){
   if(!env.DOCUMENTS)bad('R2 未绑定','NOT_CONFIGURED',503);
-  const doc=await first(env.DB,"SELECT id FROM documents WHERE id=? AND owner_id=? AND lifecycle='active'",id,p.user_id);
+  const doc=await first(env.DB,"SELECT id,version FROM documents WHERE id=? AND owner_id=? AND lifecycle='active'",id,p.user_id);
   if(!doc)bad('文书不存在或无法上传','NOT_FOUND',404);
-  const form=await request.formData(),file=form.get('file');
+  const form=await readFormData(request,MAX+10000),file=form.get('file');
   const expected=String(form.get('sha256')||''),label=String(form.get('label')||'原件').slice(0,150).replace(/[\x00-\x1f]/g,'');
   if(!/^[a-f0-9]{64}$/.test(expected))bad('必须指定可信原件 SHA-256');
   if(!file||!file.size||file.size>MAX)bad('单个原件大小必须在 1～8MB 以内','FILE_TOO_LARGE',413);
@@ -33,17 +34,16 @@ export async function restoreUpload(request,env,p,id){
     try{await validateOfficeBytes(bytes,file.type);}
     catch{bad('Office 恢复文件结构无效或含不安全内容','INVALID_OFFICE',415);}
   }
-  const old=await first(env.DB,`SELECT a.id,o.object_key,o.state object_state FROM attachments a
+  const old=await first(env.DB,`SELECT a.id,o.id object_id,o.object_key,o.state object_state FROM attachments a
     LEFT JOIN storage_objects o ON o.id=a.object_id
     WHERE a.document_id=? AND a.sha256=? AND a.state='active'`,id,expected);
   if(old){
     if(old.object_state!=='ready'||!old.object_key)bad('原件正在删除或尚未就绪，不能覆盖','ORIGINAL_NOT_READY',409);
     // D1 metadata alone does not prove the physical R2 object exists. Only an
     // explicit user-provided backup with a verified digest can repair this key.
-    if(await env.DOCUMENTS.head(old.object_key))return json({ok:true,already_restored:true,attachment_id:old.id});
-    try{await env.DOCUMENTS.put(old.object_key,bytes,{httpMetadata:{contentType:file.type}});}
-    catch{return json({ok:false,error:'R2_RESTORE_FAILED'},503);}
-    return json({ok:true,restored_missing:true,attachment_id:old.id});
+    const result=await ensureStoredOriginal(env,p,{id:old.object_id,object_key:old.object_key,sha256:expected,mime:file.type},bytes,
+      {documentId:id,attachmentId:old.id});
+    return json({ok:true,...(result.repaired?{restored_missing:true}:{already_restored:true}),attachment_id:old.id});
   }
   const attachmentCount=await first(env.DB,'SELECT COUNT(*) n FROM attachments WHERE document_id=?',id);
   if(Number(attachmentCount?.n||0)>=30)
@@ -52,7 +52,8 @@ export async function restoreUpload(request,env,p,id){
   const now=isoNow();
   if(!obj){
     const oid=randomToken(16),key=`${p.user_id}/${randomToken(20)}`;
-    await run(env.DB,'INSERT INTO storage_objects(id,owner_id,bucket,object_key,sha256,bytes,mime,quality_profile,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',oid,p.user_id,env.R2_BUCKET_NAME||'private',key,expected,bytes.length,file.type,'backup-restore','uploading',now,now);
+    try{await run(env.DB,'INSERT INTO storage_objects(id,owner_id,bucket,object_key,sha256,bytes,mime,quality_profile,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',oid,p.user_id,env.R2_BUCKET_NAME||'private',key,expected,bytes.length,file.type,'backup-restore','uploading',now,now);}
+    catch{bad('原件正在另一个恢复过程中，请稍后重试','UPLOAD_CONFLICT',409);}
     try{await env.DOCUMENTS.put(key,bytes,{httpMetadata:{contentType:file.type}});
       await run(env.DB,"UPDATE storage_objects SET state='ready',updated_at=? WHERE id=?",isoNow(),oid);
     }catch{await run(env.DB,"UPDATE storage_objects SET state='delete_failed',updated_at=? WHERE id=?",isoNow(),oid);bad('R2 恢复失败','RESTORE_UPLOAD_FAILED',503);}
@@ -60,15 +61,23 @@ export async function restoreUpload(request,env,p,id){
   }
   // An owner-scoped, ready D1 row may outlive its physical R2 bytes.
   // A verified user backup must repair missing bytes before making a new link.
-  if(obj && Number(attachmentCount?.n||0)<30 && !(await env.DOCUMENTS.head(obj.object_key))){
-    try{await env.DOCUMENTS.put(obj.object_key,bytes,{httpMetadata:{contentType:file.type}});}
-    catch{bad('原件 R2 丢失且补传失败；未建立附件引用','R2_REPAIR_FAILED',503);}
-  }
+  await ensureStoredOriginal(env,p,{...obj,sha256:expected,mime:file.type},bytes);
   const aid=randomToken(16),sort=Number(form.get('sort_order')||0);
-  await batch(env.DB,[
-    ['INSERT INTO attachments(id,document_id,object_id,file_label,sort_order,sha256,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?)',aid,id,obj.id,label,Number.isInteger(sort)?sort:0,expected,now,now],
-    ['UPDATE documents SET import_mode=?,updated_at=?,version=version+1 WHERE id=?','original',now,id]
+  // A restore may finish after another tab trashes/edits the document or fills
+  // its last slot. Bind the attachment insert to one atomic owner/version claim.
+  const result=await batch(env.DB,[
+    [`UPDATE documents SET import_mode=?,updated_at=?,version=version+1
+      WHERE id=? AND owner_id=? AND lifecycle='active' AND version=?
+      AND (SELECT COUNT(*) FROM attachments WHERE document_id=?)<30`,
+      'original',now,id,p.user_id,doc.version,id],
+    [`INSERT INTO attachments(id,document_id,object_id,file_label,sort_order,sha256,created_at,updated_at)
+      SELECT ?,?,?,?,?,?,?,? WHERE changes()=1`,aid,id,obj.id,label,Number.isSafeInteger(sort)?sort:0,expected,now,now],
+    [`INSERT INTO audit_events(id,actor_user_id,kind,entity_type,entity_id,created_at)
+      SELECT ?,?,'attachment_restored_from_backup','attachment',?,? WHERE changes()=1`,
+      randomToken(16),p.user_id,aid,now]
   ]);
+  if(result.some(row=>row.meta?.changes!==1))
+    bad('文书或附件列表已变化，请刷新后重试；尚未关联的原件可通过文件清理回收','RESTORE_CONFLICT',409);
   return json({ok:true,attachment_id:aid},201);
 }
 export async function backupOriginal(env,p,id,aid){

@@ -88,10 +88,10 @@ async function lookupKakeboIdempotency(dest,{key,actor,documentId,candidateId,op
  const raw=JSON.stringify(payload),timestamp=String(Date.now());
  try{
   const signature=await hmacHex(dest.secret,timestamp+'\n'+raw);
-  const response=await dest.fetcher(new Request(dest.url,{method:'POST',
+  const response=await dest.fetcher(new Request(dest.url,{method:'POST',redirect:'manual',
    headers:{'Content-Type':'application/json','X-DA-Timestamp':timestamp,
     'X-DA-Signature':signature,'Idempotency-Key':key},body:raw}));
-  const data=await response.json().catch(()=>null);
+  const data=await readJson(response,16000).catch(()=>null);
   if(!response.ok||data?.ok!==true||typeof data.exists!=='boolean')return null;
   if(data.exists&&(!data.remote_id||typeof data.remote_id!=='string'))return null;
   return {exists:data.exists,remoteId:data.remote_id||null,
@@ -221,7 +221,7 @@ export function validatedPayload(target,item,approved,body){
       const redacted=trim(body.redacted_sentence,220);
       if(!redacted||!trim(x.translation_zh,400))bad('请确认完整的脱敏日文句子和中文翻译','INVALID_SENTENCE',400);
       if(body.privacy_confirmed!==true)bad('请确认句子不包含个人资料','PRIVACY_CONFIRM_REQUIRED',409);
-      if(/[\\d０-９]{5,}|@|〒|\\n/.test(redacted))bad('句子疑似包含私人信息，请先脱敏','PII_WARNING',409);
+      if(/[\d０-９]{5,}|@|〒|[\r\n]/.test(redacted))bad('句子疑似包含私人信息，请先脱敏','PII_WARNING',409);
       return {operation:'sentence',language:'ja',sentence:redacted,meaning_zh:trim(x.translation_zh,400),privacy_confirmed:true,skip_existing:true};
     }
     if(!trim(x.term,100)||!trim(x.meaning_zh,200))bad('不完整的词条不可同步');
@@ -256,11 +256,11 @@ export async function ledgerPickerOptions(env,userId,kind,merchant='',recognized
  try{
   const signature=await hmacHex(dest.secret,stamp+'\n'+body);
   stage='fetch';
-  const response=await dest.fetcher(new Request(dest.url,{method:'POST',headers:{
+  const response=await dest.fetcher(new Request(dest.url,{method:'POST',redirect:'manual',headers:{
    'Content-Type':'application/json','X-DA-Timestamp':stamp,'X-DA-Signature':signature
   },body}));
   stage='parse';
-  const parsed=await response.json().catch(()=>null);
+  const parsed=await readJson(response,130000).catch(()=>null);
   if(!response.ok){
    const reason=classifyBridgeRejection('kakebo',response.status,parsed);
    // Never send the untrusted response body or URL to the user's PWA.
@@ -336,10 +336,10 @@ export async function homeflowMemberOptions(env,user,candidateId){
   const stamp=String(Date.now());
   try{
     const signature=await hmacHex(dest.secret,stamp+'\n'+raw);
-    const response=await dest.fetcher(new Request(dest.url,{method:'POST',headers:{
+    const response=await dest.fetcher(new Request(dest.url,{method:'POST',redirect:'manual',headers:{
       'Content-Type':'application/json','X-DA-Timestamp':stamp,
       'X-DA-Signature':signature,'Idempotency-Key':key},body:raw}));
-    const data=await response.json().catch(()=>null);
+    const data=await readJson(response,16000).catch(()=>null);
     if(!response.ok||data?.ok!==true||!Array.isArray(data.members))
       return {error:'HomeFlow 负责人暂时无法读取'};
     const members=data.members.slice(0,2).filter(x=>
@@ -413,7 +413,7 @@ export async function candidatePreview(request,env,p,id){
       :'请对照原文及目标 App 的账号完成二次确认。生词和句子必须先脱敏，财务内容不能直接视为已付款。'});
 }
 export async function commitCandidate(request,env,p,id){
-  const item=await first(env.DB,`SELECT c.*,d.owner_id,d.lifecycle,d.visibility,d.id document_id,d.title FROM action_candidates c JOIN documents d ON d.id=c.document_id WHERE c.id=?`,id);
+  const item=await first(env.DB,`SELECT c.*,d.owner_id,d.lifecycle,d.visibility,d.id document_id,d.title,d.version document_version FROM action_candidates c JOIN documents d ON d.id=c.document_id WHERE c.id=?`,id);
   if(!item||item.owner_id!==p.user_id||item.lifecycle!=='active')bad('候选不存在','NOT_FOUND',404);
   const target=TARGETS[item.candidate_kind];
   const verified=target==='kakebo'?await checkedFields(env,item.document_id):null;
@@ -480,28 +480,39 @@ export async function commitCandidate(request,env,p,id){
   if(existing?.state==='sending'&&existing.updated_at>staleBefore)
     return failure('SENDING','同一候选的联动正在处理中，没有发送第二份请求',409);
   const now=isoNow();
+  // Reading the body, reviewing fields and reconciling an earlier attempt may
+  // yield to a source edit or deletion. Claim only the exact live source that
+  // was validated, in the same SQL write that grants permission to send.
+  const liveSource=`EXISTS(SELECT 1 FROM action_candidates c JOIN documents d ON d.id=c.document_id
+    WHERE c.id=? AND d.id=? AND d.owner_id=? AND d.lifecycle='active'
+      AND d.version=? AND c.updated_at=? AND c.payload_json=?)`;
+  const sourceArgs=[id,item.document_id,p.user_id,item.document_version,item.updated_at,item.payload_json];
   if(!existing)await run(env.DB,`INSERT OR IGNORE INTO integration_links
     (id,candidate_id,target,idempotency_key,state,request_fingerprint,updated_at)
-    VALUES(?,?,?,?,?,?,?)`,randomToken(16),id,target,key,'pending',fingerprint,now);
+    SELECT ?,?,?,?,?,?,? WHERE ${liveSource}`,
+    randomToken(16),id,target,key,'pending',fingerprint,now,...sourceArgs);
   // Atomic D1 CAS: exactly one sender claims pending/failed, or a truly stale sending state.
   const updated=await run(env.DB,`UPDATE integration_links SET state='sending',updated_at=?,
     attempt_count=attempt_count+1,request_fingerprint=COALESCE(request_fingerprint,?)
     WHERE candidate_id=? AND target=? AND (request_fingerprint=? OR request_fingerprint IS NULL)
-      AND (state IN ('pending','failed') OR (state='sending' AND updated_at<=?))`,
-    now,fingerprint,id,target,fingerprint,staleBefore);
+      AND (state IN ('pending','failed') OR (state='sending' AND updated_at<=?))
+      AND ${liveSource}`,
+    now,fingerprint,id,target,fingerprint,staleBefore,...sourceArgs);
   if(updated.meta?.changes!==1){
     const latest=await first(env.DB,'SELECT state,remote_id,request_fingerprint FROM integration_links WHERE candidate_id=? AND target=?',id,target);
     if(latest?.request_fingerprint&&latest.request_fingerprint!==fingerprint)
       return failure('RETRY_PAYLOAD_CHANGED','另一请求已经锁定不同内容；没有重复发送',409);
     if(latest?.state==='synced'||latest?.state==='linked_existing')
       return json({ok:true,already_synced:true,remote_id:latest.remote_id,target});
+    if(!await first(env.DB,`SELECT 1 AS current WHERE ${liveSource}`,...sourceArgs))
+      return failure('SOURCE_CHANGED','文书或核验字段已变化，请刷新后重新确认；没有发送联动',409);
     return failure('SENDING','联动已有其他发送者正在处理，未重复发送',409);
   }
   const signature=await hmacHex(dest.secret,`${timestamp}\n${raw}`);
   let answer;
   try{
-    const response=await dest.fetcher(new Request(dest.url,{method:'POST',headers:{'Content-Type':'application/json','X-DA-Timestamp':timestamp,'X-DA-Signature':signature,'Idempotency-Key':key},body:raw}));
-    answer=await response.json().catch(()=>({}));
+    const response=await dest.fetcher(new Request(dest.url,{method:'POST',redirect:'manual',headers:{'Content-Type':'application/json','X-DA-Timestamp':timestamp,'X-DA-Signature':signature,'Idempotency-Key':key},body:raw}));
+    answer=await readJson(response,16000).catch(()=>({}));
     // A known 4xx is a definitive no-write outcome; expose only a safe code.
     const rejected=classifyBridgeRejection(target,response.status,answer);
     if(rejected){

@@ -1,4 +1,6 @@
 import {json,bad,readJson} from './http.js';
+import {hashString,randomToken} from './security.js';
+import {beginGoogleAuthorization,saveGoogleAuthorization,disconnectGoogleGrant} from './google-browser-oauth.js';
 
 // Code-model OAuth only. Google refresh tokens live encrypted in the existing
 // private D1; never in the PWA, logs, HTML, R2, or API responses.
@@ -6,7 +8,6 @@ const SERVICE='gmail';
 const SCOPE='https://www.googleapis.com/auth/gmail.readonly';
 const GMAIL='https://gmail.googleapis.com/gmail/v1/users/me';
 const TOKEN_ENDPOINT='https://oauth2.googleapis.com/token';
-const REVOKE_ENDPOINT='https://oauth2.googleapis.com/revoke';
 
 const dbFirst=(db,sql,...args)=>db.prepare(sql).bind(...args).first();
 const dbRun=(db,sql,...args)=>db.prepare(sql).bind(...args).run();
@@ -95,8 +96,8 @@ async function accessToken(env,p){
     return token.access_token;
   }catch(e){
     if(e?.code==='GOOGLE_REAUTH_REQUIRED'){
-      await dbRun(env.DB,"UPDATE google_oauth_grants SET status='reauth_required',updated_at=? WHERE user_id=? AND service=?",
-        now(),p.user_id,SERVICE);
+      await dbRun(env.DB,"UPDATE google_oauth_grants SET status='reauth_required',updated_at=? WHERE user_id=? AND service=? AND status='connected' AND refresh_cipher=? AND refresh_iv=?",
+        now(),p.user_id,SERVICE,grant.refresh_cipher,grant.refresh_iv);
     }
     throw e;
   }
@@ -110,54 +111,49 @@ export async function handleGoogleGmail(request,env,p,path,url){
       needs_reauthorization:grant?.status==='reauth_required',
       google_email:grant?.status==='connected'?grant.google_email:null});
   }
+  if(path==='/api/google/gmail/disconnect'&&request.method==='POST')
+    return disconnectGoogleGrant(env,p.user_id,SERVICE);
   if(!enabled(env))bad('Google 长期授权尚未配置完成','GOOGLE_NOT_CONFIGURED',503);
   if(path==='/api/google/gmail/connect'&&request.method==='POST'){
     const data=await readJson(request,5200).catch(e=>{if(e?.status)throw e;return null;});
     const code=data?.code;
     if(typeof code!=='string'||code.length<12||code.length>4096||!/^[A-Za-z0-9_./-]+$/.test(code))
       bad('Google 授权码无效','GOOGLE_BAD_CODE',400);
-    // GIS popup code model requires redirect_uri to equal the PWA origin,
-    // not an arbitrary user-supplied URI.
-    const tokens=await tokenRequest(env,{
-      client_id:String(env.GOOGLE_OAUTH_CLIENT_ID),
-      client_secret:String(env.GOOGLE_OAUTH_CLIENT_SECRET),
-      code,grant_type:'authorization_code',redirect_uri:url.origin
-    });
-    if(!tokens.access_token||!String(tokens.scope||'').split(' ').includes(SCOPE))
-      bad('未获得 Gmail 只读权限；不会保存 Google 授权','GOOGLE_SCOPE_MISSING',403);
-    const profile=await gmailGet(env,tokens.access_token,'/profile');
-    const email=String(profile.emailAddress||'').trim().toLowerCase();
-    if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.length>250)
-      bad('无法验证 Google Gmail 账户','GOOGLE_IDENTITY_MISSING',422);
-    const existing=await loadGrant(env,p);
-    if(typeof tokens.refresh_token!=='string'||tokens.refresh_token.length<12){
-      // A repeated consent often returns only an access token. Never bind
-      // another Google identity to the prior account's refresh token.
-      if(existing?.status==='connected'&&existing.google_email===email)
-        return json({ok:true,connected:true,google_email:email,reused:true});
-      bad('Google 未返回长期刷新令牌，请在 Google 账号中撤销旧授权后重新连接','GOOGLE_REFRESH_TOKEN_MISSING',409);
+    const stateHash=await hashString(randomToken());
+    await beginGoogleAuthorization(env,p.user_id,SERVICE,stateHash,'popup-code-exchange','processing');
+    try{
+      // GIS popup code model requires redirect_uri to equal the PWA origin,
+      // not an arbitrary user-supplied URI.
+      const tokens=await tokenRequest(env,{
+        client_id:String(env.GOOGLE_OAUTH_CLIENT_ID),
+        client_secret:String(env.GOOGLE_OAUTH_CLIENT_SECRET),
+        code,grant_type:'authorization_code',redirect_uri:url.origin
+      });
+      if(!tokens.access_token||!String(tokens.scope||'').split(' ').includes(SCOPE))
+        bad('未获得 Gmail 只读权限；不会保存 Google 授权','GOOGLE_SCOPE_MISSING',403);
+      const profile=await gmailGet(env,tokens.access_token,'/profile');
+      const email=String(profile.emailAddress||'').trim().toLowerCase();
+      if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.length>250)
+        bad('无法验证 Google Gmail 账户','GOOGLE_IDENTITY_MISSING',422);
+      const existing=await loadGrant(env,p);
+      if(typeof tokens.refresh_token!=='string'||tokens.refresh_token.length<12){
+        // A repeated consent often returns only an access token. Never bind
+        // another Google identity to the prior account's refresh token.
+        if(existing?.status==='connected'&&existing.google_email===email){
+          await saveGoogleAuthorization(env,{stateHash,userId:p.user_id,service:SERVICE,email,
+            cipher:existing.refresh_cipher,iv:existing.refresh_iv});
+          return json({ok:true,connected:true,google_email:email,reused:true});
+        }
+        bad('Google 未返回长期刷新令牌，请在 Google 账号中撤销旧授权后重新连接','GOOGLE_REFRESH_TOKEN_MISSING',409);
+      }
+      const sealed=await seal(env,tokens.refresh_token,p.user_id);
+      await saveGoogleAuthorization(env,{stateHash,userId:p.user_id,service:SERVICE,email,
+        cipher:sealed.refresh_cipher,iv:sealed.refresh_iv});
+      return json({ok:true,connected:true,google_email:email});
+    }catch(error){
+      await dbRun(env.DB,"UPDATE google_oauth_pending SET status='failed',error_code='GOOGLE_CALLBACK_FAILED' WHERE state_hash=? AND status='processing'",stateHash).catch(()=>{});
+      throw error;
     }
-    const sealed=await seal(env,tokens.refresh_token,p.user_id);
-    const ts=now();
-    await dbRun(env.DB,
-      "INSERT INTO google_oauth_grants(user_id,service,google_email,scope,refresh_cipher,refresh_iv,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(user_id,service) DO UPDATE SET google_email=excluded.google_email,scope=excluded.scope,refresh_cipher=excluded.refresh_cipher,refresh_iv=excluded.refresh_iv,status='connected',updated_at=excluded.updated_at",
-      p.user_id,SERVICE,email,SCOPE,sealed.refresh_cipher,sealed.refresh_iv,'connected',ts,ts);
-    return json({ok:true,connected:true,google_email:email});
-  }
-  if(path==='/api/google/gmail/disconnect'&&request.method==='POST'){
-    const grant=await loadGrant(env,p);
-    await dbRun(env.DB,"DELETE FROM google_oauth_grants WHERE user_id=? AND service=?",p.user_id,SERVICE);
-    let remotelyRevoked=false;
-    if(grant){
-      try{
-        const refresh=await openSeal(env,grant,p.user_id);
-        const r=await googleFetch(env,REVOKE_ENDPOINT,{method:'POST',
-          headers:{'Content-Type':'application/x-www-form-urlencoded'},
-          body:new URLSearchParams({token:refresh}).toString()});
-        remotelyRevoked=r.ok;
-      }catch{ /* Local disconnect remains authoritative; never re-save a token. */ }
-    }
-    return json({ok:true,connected:false,remotely_revoked:remotelyRevoked});
   }
   if(path==='/api/google/gmail/messages'&&request.method==='GET'){
     const q=String(url.searchParams.get('q')||'').trim();
