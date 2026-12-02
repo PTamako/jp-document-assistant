@@ -14,15 +14,15 @@ function harness(fetcher=async path=>path.endsWith('/candidates')?{items:[{id:'c
  const scroll={scrollTop:184};
  const problems=[];
  const state={
-  current:cell({id:'doc-1',title:'before'}),detailTab:cell('original'),
+  current:cell({id:'doc-1',title:'before'}),detailTab:cell('original'),sheet:cell(''),
   detailCandidates:cell([{id:'prior'}]),detailLoading:cell(false),
   amountVisible:cell(true),explanationExpanded:cell(true),ocrTextExpanded:cell(true),
   attachmentActionsTarget:cell({id:'attachment'}),
-  swipeOpenId:cell(''), translationStopped:0,
+  swipeOpenId:cell(''), translationStopped:0,originalRevoked:0,
   document:{querySelector:selector=>selector==='.detail-body'?scroll:null},
   invalidateStaleTranslation:()=>{},
   api:fetcher,nextTick:async()=>{},stopTranslation:()=>{state.translationStopped++;},
-  revokeOriginal:()=>{},problem:error=>problems.push(error)
+  revokeOriginal:()=>{state.originalRevoked++;},problem:error=>problems.push(error)
  };
  const context=vm.createContext(state);
  vm.runInContext('let detailOpenSerial=0;\n'+functions+'\nglobalThis.openDoc=openDoc;globalThis.closeDetail=closeDetail;',context);
@@ -52,6 +52,7 @@ test('all five tabs stay selected after same-document refresh, including editing
 test('opening a different document starts at original and resets document-only state',async()=>{
  const h=harness();
  h.state.detailTab.value='finance';
+ h.state.sheet.value='original';
  await h.openDoc('doc-2');
  assert.equal(h.state.current.value.id,'doc-2');
  assert.equal(h.state.detailTab.value,'original');
@@ -59,6 +60,8 @@ test('opening a different document starts at original and resets document-only s
  assert.equal(h.state.amountVisible.value,false);
  assert.equal(h.state.ocrTextExpanded.value,false);
  assert.equal(h.state.explanationExpanded.value,false);
+ assert.equal(h.state.originalRevoked,1);
+ assert.equal(h.state.sheet.value,'');
 });
 test('tab selected while same-document API is in flight is never overwritten',async()=>{
  const response=deferred();

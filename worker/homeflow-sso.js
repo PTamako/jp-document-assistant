@@ -1,4 +1,4 @@
-import {json,bad} from './http.js';
+import {json,bad,readJson} from './http.js';
 import {randomToken,hashString,hmacHex,safeEqual,parseCookie,cookieForSession,isoNow} from './security.js';
 
 // Stage B/E: server-bound HomeFlow SSO bridge for THIS Worker only.
@@ -240,9 +240,7 @@ export async function homeflowSsoProgress(request,env,url){
    return reject();
  let input;
  try{
-   const raw=await request.text();
-   if(raw.length>2048)return reject();
-   input=JSON.parse(raw);
+   input=await readJson(request,2048);
  }catch{return reject();}
  if(!input||Object.keys(input).sort().join(',')!=='resume_secret,state'||
     !/^[a-f0-9]{64}$/.test(input.state||'')||
@@ -302,9 +300,7 @@ export async function completeHomeFlowSso(request,env,url){
    return invalidCallback('SSO_INVALID_PROOF');
  let params;
  try{
-   const body=await request.text();
-   if(body.length>2048)throw Error('too long');
-   params=JSON.parse(body);
+   params=await readJson(request,2048);
  }catch{return invalidCallback('SSO_INVALID_PROOF');}
  const state=params?.state,resumeSecret=params?.resume_secret;
  if(typeof state!=='string'||!/^[a-f0-9]{64}$/.test(state)||

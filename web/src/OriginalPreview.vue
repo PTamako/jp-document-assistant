@@ -28,12 +28,21 @@ async function renderPage(number){
     pdfPage=await pdfDocument.getPage(number);
     if(closed||serial!==renderSerial)return;
     const base=pdfPage.getViewport({scale:1});
-    // Bound decoded pixels on iPhones; render the requested page only.
-    const scale=Math.max(0.25,Math.min(2.5,1800/base.width,Math.sqrt(3000000/(base.width*base.height))));
+    if(![base.width,base.height].every(value=>Number.isFinite(value)&&value>0))
+      throw new Error('PDF 页面尺寸无效');
+    // Bound both decoded pixels and canvas dimensions on iPhones. A minimum
+    // scale would defeat the pixel budget for very large or extremely tall PDFs.
+    const scale=Math.min(2.5,1800/base.width,4096/base.height,Math.sqrt(3000000/base.width/base.height));
+    if(!Number.isFinite(scale)||scale<=0)throw new Error('PDF 页面尺寸超出预览范围');
     const viewport=pdfPage.getViewport({scale});
+    if(![viewport.width,viewport.height].every(value=>Number.isFinite(value)&&value>0))
+      throw new Error('PDF 页面尺寸无效');
+    const width=Math.max(1,Math.floor(viewport.width)),height=Math.max(1,Math.floor(viewport.height));
+    if(width>1800||height>4096||width*height>3000000)
+      throw new Error('PDF 页面尺寸超出预览范围');
     canvas=document.createElement('canvas');
-    canvas.width=Math.max(1,Math.round(viewport.width));
-    canvas.height=Math.max(1,Math.round(viewport.height));
+    canvas.width=width;
+    canvas.height=height;
     const context=canvas.getContext('2d',{alpha:false});
     if(!context)throw new Error('此设备无法绘制 PDF 页面');
     context.fillStyle='#fff';

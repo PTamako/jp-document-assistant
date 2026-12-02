@@ -1,6 +1,6 @@
 // Finance approvals must reference a stable account actually owned by the
 // originating HomeFlow member. Never map a display name to an account ID.
-import {bad,json} from './http.js';
+import {bad,json,readText} from './http.js';
 const hex64=/^[0-9a-f]{64}$/i;
 const hex32=/^[0-9a-f]{32}$/i;
 // Prefer a separately rotated key when present; otherwise reuse the already
@@ -47,7 +47,7 @@ export async function verifiedDocumentFinanceAccount(env,principal,accountId,ent
       }));
     if(response.status!==200||response.headers.has('location'))
       bad('家計簿未验证该账户，申请不会提交','ACCOUNT_NOT_VERIFIED',409);
-    const answer=await response.text();
+    const answer=await readText(response,4800);
     if(answer.length>1200)throw Error('oversized account proof');
     proof=JSON.parse(answer);
   }catch(err){
@@ -88,7 +88,7 @@ export async function listDocumentFinanceAccounts(env,p){
     body:raw}));
   if(res.status!==200||res.headers.has('location'))
    bad('尚未验证本人金融账户','ACCOUNT_SELECTION_UNAVAILABLE',409);
-  const rawResult=await res.text();
+  const rawResult=await readText(res,56000);
   if(rawResult.length>14000)throw Error('oversized response');
   result=JSON.parse(rawResult);
  }catch(err){

@@ -76,8 +76,9 @@ export async function processDocumentAiJob(env,id){
     if(claim.meta?.changes!==1)return {ai_status:'in_progress'};
     const job=await get(env.DB,'SELECT * FROM document_ai_jobs WHERE document_id=?',id);
     if(!job||job.state!=='running'||job.started_at!==now)return {ai_status:'in_progress'};
-    const doc=await get(env.DB,`SELECT id,category,household_id,visibility,ai_provider,ai_consent_at,extracted_text_ja
-       FROM documents WHERE id=? AND lifecycle='active'`,id);
+    const doc=await get(env.DB,`SELECT d.id,d.category,d.household_id,d.visibility,d.ai_provider,d.ai_consent_at,d.extracted_text_ja
+       FROM documents d JOIN users u ON u.id=d.owner_id
+       WHERE d.id=? AND d.lifecycle='active' AND u.status='active'`,id);
     if(!doc||doc.ai_provider!==job.provider||!doc.extracted_text_ja||
        await hashString(doc.extracted_text_ja)!==job.source_sha){
       await finish(env.DB,id,job,'failed','stale_or_deleted');

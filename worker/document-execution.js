@@ -3,6 +3,7 @@
 // to execute or read its contents. Network errors are receipt-unknown.
 import {openDocumentIntent} from './document-intent-crypto.js';
 import {hashString,randomToken,isoNow} from './security.js';
+import {readText} from './http.js';
 const hex=/^[a-f0-9]{64}$/i,id32=/^[a-f0-9]{32}$/i;
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const core=['request_id','resource_id','household_id','requester_user_id','payload_sha256'];
@@ -30,7 +31,7 @@ async function signedBody(req,secret,client,domain,keys){
  if(req.headers.get('x-approval-client')!==client||
   !/^\d{13}$/.test(stamp||'')||Math.abs(Date.now()-Number(stamp))>300000||
   !hex.test(sig||''))return null;
- let raw,b;try{raw=await req.text();if(raw.length>1600)return null;b=JSON.parse(raw)}
+ let raw,b;try{raw=await readText(req,6400);if(raw.length>1600)return null;b=JSON.parse(raw)}
  catch{return null}
  if(!exactKeys(b,keys)||!eq(await mac(secret,domain,stamp,raw),sig)||
   !uuid.test(b.request_id)||!id32.test(b.resource_id)||
@@ -107,7 +108,7 @@ async function currentProof(env,b){
     'x-approval-signature':await mac(env.DOCUMENT_APPROVAL_VERIFICATION_SECRET,
      'jpda:execution-proof',stamp,raw)},body:raw}));
   if(res.status!==200||res.headers.has('location'))return false;
-  const text=await res.text();if(text.length>1900)return false;
+  const text=await readText(res,7600);if(text.length>1900)return false;
   const p=JSON.parse(text);
   return p?.ok===true&&p.verified===true&&p.execution_authorized===true&&
    p.execution_status==='executing'&&p.operation==='document.sync.finance'&&
@@ -161,7 +162,7 @@ async function target(env,b,op,receiptOnly){
      receiptOnly?'jpda:finance-receipt':'jpda:finance-execute',stamp,raw)},
    body:raw}));
   if(response.status!==200||response.headers.has('location'))return null;
-  const text=await response.text();if(text.length>1900)return null;
+  const text=await readText(response,7600);if(text.length>1900)return null;
   const result=JSON.parse(text);
   return result?.ok===true&&result.applied===true&&
    result.approval_id===b.request_id&&result.candidate_id===b.resource_id&&

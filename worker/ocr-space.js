@@ -71,6 +71,7 @@ export async function ocrSpaceAttachment(request,env,p,documentId){
   await run(env.DB,'UPDATE ocr_space_utc_daily SET calls=MAX(0,calls-1) WHERE day_utc=?',utc);
   return failure('OCR_IN_PROGRESS','这份原件已有识别请求；没有重复调用',409);
  }
+ let invoked=false;
  try{
   const object=await env.DOCUMENTS.get(row.object_key);
   if(!object)throw Error('ORIGINAL_MISSING');
@@ -79,23 +80,36 @@ export async function ocrSpaceAttachment(request,env,p,documentId){
   const digest=[...new Uint8Array(await crypto.subtle.digest('SHA-256',bytes))]
     .map(x=>x.toString(16).padStart(2,'0')).join('');
   if(digest!==row.sha256)throw Error('ORIGINAL_MISMATCH');
+  const authorized=await first(env.DB,`SELECT a.id FROM documents d JOIN users u ON u.id=d.owner_id
+    JOIN attachments a ON a.document_id=d.id JOIN storage_objects o ON o.id=a.object_id
+    WHERE d.id=? AND d.owner_id=? AND d.lifecycle='active' AND u.status='active'
+      AND a.id=? AND a.state='active' AND o.id=? AND o.state='ready' AND o.sha256=?`,
+    documentId,p.user_id,aid,row.object_id,row.sha256);
+  if(!authorized)throw Error('OCR_SOURCE_CHANGED');
   const form=new FormData();
   form.append('file',new Blob([bytes],{type:row.mime}),'document.'+({ 'application/pdf':'pdf','image/jpeg':'jpg','image/png':'png','image/webp':'webp' }[row.mime]));
   form.append('OCREngine','3');form.append('language','auto');form.append('scale','true');
+  invoked=true;
   const response=await (env.OCR_SPACE_FETCH||fetch)('https://api.ocr.space/parse/image',{
    method:'POST',headers:{apikey:env.OCR_SPACE_API_KEY},body:form,
+   redirect:'manual',
    signal:AbortSignal.timeout(25000)
   });
   if(!response.ok)throw Error('OCR_PROVIDER_FAILED');
-  const parsed=parseOcrSpaceResult(await response.json());
+  const parsed=parseOcrSpaceResult(await readJson(response,1024*1024));
   if(!parsed)throw Error('OCR_RESULT_EMPTY');
   await run(env.DB,"UPDATE ocr_attempts SET state='success',candidate_text_ja=?,updated_at=? WHERE owner_id=? AND object_id=? AND model_id=?",
    parsed,isoNow(),p.user_id,row.object_id,MODEL);
   return json({ok:true,verified:false,cached:false,text:parsed,
    warning:'内容由第三方免费 OCR 返回，仅用于人工核对；不会自动写入三个 App'});
- }catch{
+ }catch(error){
   await run(env.DB,"UPDATE ocr_attempts SET state='failed',updated_at=? WHERE owner_id=? AND object_id=? AND model_id=?",
    isoNow(),p.user_id,row.object_id,MODEL);
+  // A known pre-dispatch failure consumes no provider request. Once fetch was
+  // invoked, network errors/timeouts stay charged and never trigger an auto retry.
+  if(!invoked)await run(env.DB,'UPDATE ocr_space_utc_daily SET calls=MAX(0,calls-1) WHERE day_utc=?',utc);
+  if(!invoked&&error?.message==='OCR_SOURCE_CHANGED')
+    return failure('SOURCE_CHANGED','文书、附件或账号状态已变化，未向 OCR.space 发送原件',409);
   return failure('OCR_SPACE_FAILED','云端 OCR 未得到可验证文字，原文没有被修改，也不会自动重试',503);
  }
 }

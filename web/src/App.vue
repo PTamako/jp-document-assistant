@@ -1011,6 +1011,8 @@ async function openDoc(id,{preserveScroll=true}={}){
     ?document.querySelector('.detail-body')?.scrollTop:null;
   detailLoading.value=true;
   if(!sameDocument){
+    revokeOriginal();
+    if(sheet.value==='original')sheet.value='';
     detailCandidates.value=[];
     amountVisible.value=false;
     stopTranslation({clear:true});
@@ -1216,32 +1218,43 @@ async function retryLocalOcr(){
 async function importDocument(){
   if(!aiProvider.value){problem(new Error('请选择分析方式'));return;}
   if(aiProvider.value==='gemini'&&!geminiConsent.value){problem(new Error('请确认发送至 Gemini'));return;}
+  const epoch=accountEpoch.snapshot(),send=accountApi(epoch);
+  const mode=inputMode.value,retention=fileRetention.value,source=fileSource.value;
+  const file=fileDraft.value,text=fileText.value,draft={...textDraft};
+  const provider=aiProvider.value,consent=geminiConsent.value;
+  const initialSheet=sheet.value,detailSerial=detailOpenSerial;
+  const stillCurrent=()=>accountEpoch.isCurrent(epoch)&&sheet.value===initialSheet&&
+    (mode!=='file'||fileDraft.value===file);
   busy.value=true;error.value='';
   try{
     let result;
-    if(inputMode.value==='text'){
-      if(!textDraft.text.trim())throw new Error('请先粘贴或输入日文内容');
-      result=await api('/api/documents/import/text',{method:'POST',body:{title:textDraft.title,text:textDraft.text,source_type:textDraft.source_type,retention:textDraft.retention,ai_provider:aiProvider.value,gemini_consent:geminiConsent.value}});
+    if(mode==='text'){
+      if(!draft.text.trim())throw new Error('请先粘贴或输入日文内容');
+      result=await send('/api/documents/import/text',{method:'POST',body:{title:draft.title,text:draft.text,source_type:draft.source_type,retention:draft.retention,ai_provider:provider,gemini_consent:consent}});
     }else{
-      if(!fileDraft.value)throw new Error('请先选择 PDF、Word、Excel、PowerPoint 或照片');
-      if(fileRetention.value!=='original'){
-        if(!fileText.value.trim())throw new Error('没有文字层，请人工填写或明确选择保留原件');
-        result=await api('/api/documents/import/text',{method:'POST',body:{title:fileDraft.value.name,text:fileText.value,
-          source_type:fileSource.value,retention:fileRetention.value,ai_provider:aiProvider.value,gemini_consent:geminiConsent.value}});
+      if(!file)throw new Error('请先选择 PDF、Word、Excel、PowerPoint 或照片');
+      if(retention!=='original'){
+        if(!text.trim())throw new Error('没有文字层，请人工填写或明确选择保留原件');
+        result=await send('/api/documents/import/text',{method:'POST',body:{title:file.name,text,
+          source_type:source,retention,ai_provider:provider,gemini_consent:consent}});
       }else{
-        const compressed=await compressImage(fileDraft.value);
-        const form=new FormData();form.append('file',compressed,compressed.name);form.append('retention','original');form.append('source_type',fileSource.value);form.append('ai_provider',aiProvider.value);form.append('gemini_consent',String(geminiConsent.value));
-        if(fileText.value.trim())form.append('extracted_text',fileText.value);
-        result=await api('/api/documents/import/file',{method:'POST',body:form,form:true});
+        const compressed=await compressImage(file);
+        accountEpoch.assertCurrent(epoch);
+        if(!stillCurrent())return;
+        const form=new FormData();form.append('file',compressed,compressed.name);form.append('retention','original');form.append('source_type',source);form.append('ai_provider',provider);form.append('gemini_consent',String(consent));
+        if(text.trim())form.append('extracted_text',text);
+        result=await send('/api/documents/import/file',{method:'POST',body:form,form:true});
       }
     }
+    accountEpoch.assertCurrent(epoch);
+    if(!stillCurrent())return;
     const id=result.document_id;
     const saved=result.saved!==false;
-    flash(saved?(result.reused?'已关联此前导入的文书':inputMode.value==='file'?(fileRetention.value==='original'?'原件已保存到私有 R2，文字和日期仍须核对':'文字已导入，原件未上传 R2'):'文字已导入，字段待确认'):'规则预览已完成，内容未保存');
+    flash(saved?(result.reused?'已关联此前导入的文书':mode==='file'?(retention==='original'?'原件已保存到私有 R2，文字和日期仍须核对':'文字已导入，原件未上传 R2'):'文字已导入，字段待确认'):'规则预览已完成，内容未保存');
     if(!saved){notice.value+=(result.analysis?.explanation_zh?`：${result.analysis.explanation_zh}`:'');}
     closeSheet();
-    if(saved){for(const p of Object.values(pages))p.loaded=false;await loadTab(activeTab.value==='mine'?'docs':activeTab.value);if(id)await openDoc(id);}
-  }catch(e){problem(e);}finally{busy.value=false;}
+    if(saved){for(const p of Object.values(pages))p.loaded=false;await loadTab(activeTab.value==='mine'?'docs':activeTab.value);accountEpoch.assertCurrent(epoch);if(id&&detailOpenSerial===detailSerial)await openDoc(id);}
+  }catch(e){if(accountEpoch.isCurrent(epoch))problem(e);}finally{if(accountEpoch.isCurrent(epoch))busy.value=false;}
 }
 async function saveManualSalary(){
  if(!current.value||busy.value)return;
@@ -1384,9 +1397,25 @@ async function deleteAttachment(){if(!pendingAttachment.value)return;busy.value=
  pendingAttachment.value=null;sheet.value='recycle';await refreshTrash();flash(result.warning||'附件记录已清理，最后一个引用的 R2 原件同步删除');
 }catch(e){problem(e);}finally{busy.value=false;}}
 async function appendFiles(event){const files=Array.from(event.target.files||[]);if(!files.length||!current.value)return;
- busy.value=true;try{for(const f of files){const optimized=await compressImage(f);const form=new FormData();form.append('file',optimized,optimized.name);form.append('retention','original');await api(`/api/documents/${current.value.id}/attachments`,{method:'POST',body:form,form:true});}
- await openDoc(current.value.id);flash(`已添加 ${files.length} 页原件，尚待人工确认识别内容`);
- }catch(e){problem(e);}finally{busy.value=false;if(extraFileInput.value)extraFileInput.value.value='';}}
+ const epoch=accountEpoch.snapshot(),send=accountApi(epoch),id=current.value.id,detailSerial=detailOpenSerial;
+ const stillCurrent=()=>accountEpoch.isCurrent(epoch)&&current.value?.id===id&&detailOpenSerial===detailSerial;
+ busy.value=true;try{
+   for(const f of files){
+     if(!stillCurrent())return;
+     const optimized=await compressImage(f);
+     accountEpoch.assertCurrent(epoch);
+     if(!stillCurrent())return;
+     const form=new FormData();form.append('file',optimized,optimized.name);form.append('retention','original');
+     await send(`/api/documents/${id}/attachments`,{method:'POST',body:form,form:true});
+     if(!stillCurrent())return;
+   }
+   const refresh=openDoc(id),refreshSerial=detailOpenSerial;
+   await refresh;
+   if(accountEpoch.isCurrent(epoch)&&current.value?.id===id&&detailOpenSerial===refreshSerial)
+     flash(`已添加 ${files.length} 页原件，尚待人工确认识别内容`);
+ }catch(e){if(stillCurrent())problem(e);}finally{
+   if(accountEpoch.isCurrent(epoch)){busy.value=false;event.target.value='';}
+ }}
 function openCompleteDeadline(){
  const proposed=current.value?.fields?.find(f=>f.field_key==='due_date'&&f.review_state==='unreviewed'&&f.source_quote?.startsWith('年份自动补全'));
  missingYearDateDraft.value=proposed?.normalized_value||'';
@@ -1414,7 +1443,7 @@ async function refreshInterpretation(){
  }catch(e){problem(e);}finally{busy.value=false;}
 }
 function editText(){editTextDraft.value=current.value?.extracted_text_ja||'';sheet.value='editText';}
-async function saveSourceText(){busy.value=true;try{await api(`/api/documents/${current.value.id}/source-text`,{method:'PATCH',body:{text:editTextDraft.value,confirm_reset_review:true}});const id=current.value.id;sheet.value='';editTextDraft.value='';await openDoc(id);flash('文字已保存并重新生成待核验字段');}catch(e){problem(e);}finally{busy.value=false;}}
+async function saveSourceText(){busy.value=true;try{await api(`/api/documents/${current.value.id}/source-text`,{method:'PATCH',body:{text:editTextDraft.value,version:current.value.version,confirm_reset_review:true}});const id=current.value.id;sheet.value='';editTextDraft.value='';await openDoc(id);flash('文字已保存并重新生成待核验字段');}catch(e){problem(e);}finally{busy.value=false;}}
 function openOcrSpace(a){ocrAttachmentPending.value=a;ocrSpaceConsent.value=false;sheet.value='ocrSpaceConfirm';}
 async function confirmOcrSpace(){
  if(!current.value||!ocrAttachmentPending.value||!ocrSpaceConsent.value)return;
@@ -1468,7 +1497,19 @@ async function selectBackup(event){
  }catch(e){if(accountEpoch.isCurrent(epoch))problem(e);}
  finally{if(accountEpoch.isCurrent(epoch))busy.value=false;}
 }
-async function confirmRestore(){busy.value=true;try{const r=await restoreBatch(accountApi(accountEpoch.snapshot()),restoreArchive.value,true);sheet.value='';backupFile.value=null;restoreArchive.value=null;restorePreview.value=[];for(const page of Object.values(pages))page.loaded=false;flash(`已恢复 ${r.metadata_restored} 份资料、${r.originals_restored} 个原件；失败 ${r.failures.length} 件`);}catch(e){problem(e);}finally{busy.value=false;}}
+async function confirmRestore(){
+  if(busy.value||!restoreArchive.value)return;
+  const epoch=accountEpoch.snapshot(),archive=restoreArchive.value;
+  busy.value=true;
+  try{
+    const r=await restoreBatch(accountApi(epoch),archive,true);
+    accountEpoch.assertCurrent(epoch);
+    sheet.value='';backupFile.value=null;restoreArchive.value=null;restorePreview.value=[];
+    for(const page of Object.values(pages))page.loaded=false;
+    flash(`已恢复 ${r.metadata_restored} 份资料、${r.originals_restored} 个原件；失败 ${r.failures.length} 件`);
+  }catch(e){if(accountEpoch.isCurrent(epoch))problem(e);}
+  finally{if(accountEpoch.isCurrent(epoch))busy.value=false;}
+}
 async function toggleDocument(key,value){if(!current.value)return;busy.value=true;try{const id=current.value.id;await api(`/api/documents/${id}`,{method:'PATCH',body:{[key]:value,version:current.value.version}});sheet.value='';await openDoc(id);for(const page of Object.values(pages))page.loaded=false;flash('文书状态已更新');}catch(e){problem(e);}finally{busy.value=false;}}
 async function prepareTopupCandidate(){
   if(busy.value||!canManageCurrent.value||!current.value||!topupAdvice.value)return;
@@ -1735,18 +1776,20 @@ async function permanentDelete(){busy.value=true;try{
 }catch(e){problem(e);}finally{busy.value=false;}}
 async function showOriginal(a){
   if(!current.value)return;
-  const epoch=accountEpoch.snapshot(),id=current.value.id;
+  const epoch=accountEpoch.snapshot(),id=current.value.id,detailSerial=detailOpenSerial;
   revokeOriginal();
   const serial=originalOpenSerial;
+  const stillCurrent=()=>accountEpoch.isCurrent(epoch)&&serial===originalOpenSerial&&
+    detailSerial===detailOpenSerial&&current.value?.id===id;
   busy.value=true;
   try{
     const response=await fetch(`/api/documents/${id}/attachments/${a.id}/content`,{credentials:'same-origin',cache:'no-store',signal:accountController.signal});
     accountEpoch.assertCurrent(epoch);
-    if(serial!==originalOpenSerial)return;
+    if(!stillCurrent())return;
     if(!response.ok)throw new Error('无法读取私人原件');
     const blob=await response.blob();
     accountEpoch.assertCurrent(epoch);
-    if(serial!==originalOpenSerial)return;
+    if(!stillCurrent())return;
     const supported=['application/pdf','image/jpeg','image/png','image/webp'];
     const declared=[blob.type,a.mime].map(s=>String(s||'').split(';')[0].trim().toLowerCase()).find(s=>supported.includes(s));
     const suffix=/\.pdf$/i.test(a.file_label||'')?'application/pdf':
@@ -1758,7 +1801,7 @@ async function showOriginal(a){
     originalBlob.value=blob;
     originalUrl.value=URL.createObjectURL(blob);
     sheet.value='original';
-  }catch(e){if(accountEpoch.isCurrent(epoch)&&serial===originalOpenSerial)problem(e);}
+  }catch(e){if(stillCurrent())problem(e);}
   finally{if(accountEpoch.isCurrent(epoch))busy.value=false;}
 }
 function revokeOriginal(){
@@ -2355,8 +2398,8 @@ onBeforeUnmount(()=>{if(aiStatusInterval!==null)clearInterval(aiStatusInterval);
       <template v-else-if="sheet==='ocrSpaceConfirm'"><h2>OCR.space</h2><p class="fine-print">将此附件发送至第三方识别。</p><label class="check-row"><input type="checkbox" v-model="ocrSpaceConsent"/>同意发送</label><div class="sheet-actions"><button class="secondary" @click="closeSheet">取消</button><button class="primary" :disabled="busy||!ocrSpaceConsent" @click="confirmOcrSpace">识别</button></div></template>
       <template v-else-if="sheet==='ocrConfirm'"><h2>AI 图片识别</h2><p class="fine-print">发送图片至 Cloudflare AI，结果需核对。</p><label class="check-row"><input type="checkbox" v-model="ocrRetryStale"/>重试超时任务</label><label class="check-row"><input type="checkbox" v-model="ocrRetryEmpty"/>重试空结果</label><div class="sheet-actions"><button class="secondary" @click="closeSheet">取消</button><button class="primary" :disabled="busy" @click="confirmRunOcr">识别</button></div></template>
       <template v-else-if="sheet==='editText'"><h2>人工核对日文原文</h2><p class="fine-print">请对照原图确认。修改文字将重新生成全部候选字段，先前审核的字段会被重置，不会自动记账或创建任务。</p><textarea v-model="editTextDraft" rows="10" placeholder="请输入或粘贴日文内容"></textarea><div class="sheet-actions"><button class="secondary" @click="closeSheet">取消</button><button class="primary" :disabled="busy||!editTextDraft.trim()" @click="saveSourceText">保存并重新分析</button></div></template>
-      <template v-else-if="sheet==='backup'"><h2>备份与恢复</h2><p class="fine-print">一次最多 5 份、ZIP 不超过 32 MB。请保存到你选择的 iCloud Drive/电脑，不在本 App 长期保存。仅 JSON 无法恢复永久删除后的原件。</p>
-        <label class="form-label">备份范围<select v-model="backupScope" @change="backupOffset=0"><option value="all">我的全部文书（分包）</option><option value="month">某个月份</option><option value="year">某个年份</option></select></label>
+      <template v-else-if="sheet==='backup'"><h2>备份与恢复</h2><p class="fine-print">一次最多 5 份、ZIP 不超过 32 MB。仅包含未删除文书；回收站文书请先恢复再备份。请保存到你选择的 iCloud Drive/电脑，不在本 App 长期保存。仅 JSON 无法恢复永久删除后的原件。</p>
+        <label class="form-label">备份范围<select v-model="backupScope" @change="backupOffset=0"><option value="all">我的未删除文书（分包）</option><option value="month">某个月份</option><option value="year">某个年份</option></select></label>
         <label v-if="backupScope!=='all'" class="form-label">{{backupScope==='year'?'年份（如 2026）':'月份（如 2026-11）'}}<input v-model="backupMonth" :placeholder="backupScope==='year'?'2026':'2026-11'" /></label>
         <label class="check-row"><input type="checkbox" v-model="backupIncludeOriginals" /> 包含 R2 私有原件（需要按需下载）</label>
         <label class="form-label">可选备份加密密码（至少12位）<input v-model="backupPass" type="password" autocomplete="new-password" placeholder="留空则输出未加密 ZIP" /></label>

@@ -1,6 +1,7 @@
 import {hashString,randomToken,isoNow} from './security.js';
 import {GEMINI_MODEL,reserveGeminiRequest} from './gemini-budget.js';
 import {resolveJapaneseReading} from '../shared/japanese-readings.js';
+import {readJson} from './http.js';
 
 const CF_MODEL='@cf/qwen/qwen3.8-27b';
 // Flash-Lite favors short structured documents; minimal thinking limits time and token use.
@@ -206,6 +207,7 @@ async function generate(env,provider,source){
  try{
   response=await fetch('https://generativelanguage.googleapis.com/v1beta/models/'+GEMINI_MODEL+':generateContent',{
    method:'POST',headers:{'Content-Type':'application/json','x-goog-api-key':env.GEMINI_API_KEY},
+   redirect:'manual',
    signal:AbortSignal.timeout(GEMINI_REQUEST_TIMEOUT_MS),
     body:JSON.stringify({contents:[{role:'user',parts:[{text:content}]}],
     generationConfig:geminiGenerationConfig()})
@@ -218,11 +220,11 @@ async function generate(env,provider,source){
   // Extract only a finite set of safe error classes; no raw Google response is
   // returned to the browser, logged, or saved to D1.
   const failureBody=response.status===400
-   ?await response.json().catch(()=>null):null;
+   ?await readJson(response,64000).catch(()=>null):null;
   throw Error(classifyGeminiHttpError(response.status,failureBody));
  }
  let body;
- try{body=await response.json();}catch(error){
+ try{body=await readJson(response,256000);}catch(error){
   const category=classifyGeminiTransportError(error);
   throw Error(category==='gemini_timeout'?'gemini_timeout':'gemini_invalid_response');
  }
@@ -347,6 +349,15 @@ export async function analyzeDocumentAi(env,doc,{sensitive=false}={}){
   }
  }
  try{
+  // Queueing, D1 quota reservation and source edits can interleave across devices.
+  // Recheck the current owner and per-document choice immediately before sending
+  // private text; checking only after the provider replies would be too late.
+  const authorized=await first(env.DB,`SELECT d.id FROM documents d JOIN users u ON u.id=d.owner_id
+    WHERE d.id=? AND d.lifecycle='active' AND u.status='active'
+      AND d.ai_provider=? AND d.extracted_text_ja=?
+      AND (?!='gemini' OR (d.ai_consent_at IS NOT NULL AND d.ai_consent_at=?))`,
+    doc.id,provider,source,provider,doc.ai_consent_at||null);
+  if(!authorized){await failClaim('stale_document');return {ai_status:'stale_document'};}
   const result=normalizeAiAnalysis(await generate(env,provider,source),source);
   if(!result)throw Error(provider==='gemini'?'gemini_invalid_json':'cloudflare_invalid_json');
   const current=await first(env.DB,"SELECT extracted_text_ja,ai_provider,lifecycle FROM documents WHERE id=?",doc.id);

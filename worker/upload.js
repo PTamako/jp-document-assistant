@@ -1,5 +1,5 @@
 // Bounded, explicit multi-page imports. One owner-scoped R2 object per unique content hash.
-import { json,bad,failure } from './http.js';
+import { json,bad,failure,readFormData } from './http.js';
 import { randomToken,isoNow } from './security.js';
 const first=(db,s,...a)=>db.prepare(s).bind(...a).first();
 const run=(db,s,...a)=>db.prepare(s).bind(...a).run();
@@ -13,6 +13,44 @@ export function validSignature(m,b){
   if(m==='application/pdf')return new TextDecoder().decode(b.slice(0,5))==='%PDF-';
   return false;
 }
+// Call only with explicitly uploaded, signature- and SHA-verified bytes. R2 and
+// D1 do not share a transaction, so recheck metadata after repair before reporting
+// success. A key deleted while PUT was in flight may be removed only when D1 has
+// no storage row for that exact random key, regardless of owner.
+export async function ensureStoredOriginal(env,p,object,bytes,{documentId=null,attachmentId=null}={}){
+  const current=()=>first(env.DB,`SELECT id,state FROM storage_objects
+    WHERE id=? AND owner_id=? AND object_key=? AND sha256=? AND mime=?`,
+    object.id,p.user_id,object.object_key,object.sha256,object.mime);
+  const reference=()=>first(env.DB,`SELECT a.id FROM attachments a JOIN documents d ON d.id=a.document_id
+    WHERE d.id=? AND d.owner_id=? AND d.lifecycle='active'
+      AND a.object_id=? AND a.state='active'`+(attachmentId?' AND a.id=?':''),
+    documentId,p.user_id,object.id,...(attachmentId?[attachmentId]:[]));
+  const check=async()=>{
+    const row=await current();
+    if(!row||row.state!=='ready')bad('原件已删除或正在清理，请刷新后重试','ORIGINAL_NOT_READY',409);
+    if(documentId&&!(await reference()))bad('原件引用或文书状态已变化，请刷新后重试','ORIGINAL_RELINK_REQUIRED',409);
+    return row;
+  };
+  await check();let repaired=false;
+  let found;
+  try{found=await env.DOCUMENTS.head(object.object_key);}
+  catch{bad('原件状态核对失败，请稍后重试','R2_REPAIR_FAILED',503);}
+  if(!found){
+    await check();
+    try{await env.DOCUMENTS.put(object.object_key,bytes,{httpMetadata:{contentType:object.mime}});repaired=true;}
+    catch{bad('原件补传失败，未确认附件复用成功','R2_REPAIR_FAILED',503);}
+  }
+  const row=await current();
+  if(!row||row.state!=='ready'){
+    if(repaired&&!(await first(env.DB,'SELECT id FROM storage_objects WHERE object_key=?',object.object_key))){
+      try{await env.DOCUMENTS.delete(object.object_key);}
+      catch{bad('原件已并发删除，补传文件清理未完成，请稍后核查','R2_REPAIR_CLEANUP_FAILED',503);}
+    }
+    bad('原件已删除或正在清理，补传未生效','ORIGINAL_NOT_READY',409);
+  }
+  if(documentId&&!(await reference()))bad('文书或附件状态已变化，未确认复用成功','ORIGINAL_RELINK_REQUIRED',409);
+  return {repaired};
+}
 export async function attachPage(request,env,p,id){
   if(!env.DOCUMENTS)bad('私有 R2 未配置','NOT_CONFIGURED',503);
   if(Number(request.headers.get('Content-Length')||0)>limit+10000)bad('上传大小超过单文件 8MB','FILE_TOO_LARGE',413);
@@ -24,7 +62,7 @@ export async function attachPage(request,env,p,id){
   if(!doc)bad('文书不存在','NOT_FOUND',404);
   // Shared attachments are readable by family members, but only their
   // original document owner can add new attachments.
-  const form=await request.formData(),file=form.get('file');
+  const form=await readFormData(request,limit+10000),file=form.get('file');
   if(form.get('retention')!=='original')bad('明确选择保留原件后方可上传');
   if(!file||typeof file.arrayBuffer!=='function'||file.size<1||file.size>limit)bad('请选择不超过8MB的图片或 PDF');
   const mime=String(file.type||'').toLowerCase();
@@ -32,17 +70,15 @@ export async function attachPage(request,env,p,id){
   const bytes=new Uint8Array(await file.arrayBuffer());
   if(!validSignature(mime,bytes))bad('文件签名与类型不匹配','INVALID_MEDIA',415);
   const digest=await sha(bytes),label=String(file.name||'文书页').replace(/[\x00-\x1f]/g,'').slice(0,150);
-  const prior=await first(env.DB,`SELECT a.id,o.object_key,o.state object_state FROM attachments a
+  const prior=await first(env.DB,`SELECT a.id,o.id object_id,o.object_key,o.state object_state FROM attachments a
     JOIN storage_objects o ON o.id=a.object_id
     WHERE a.document_id=? AND o.sha256=? AND a.state='active'`,id,digest);
   if(prior){
     if(prior.object_state!=='ready')bad('原件正在清理或尚未就绪，请先核对该文书','ORIGINAL_NOT_READY',409);
     // Explicit user upload carries verified bytes. A D1 ready row is not
     // proof that R2 still holds the object; repair before claiming reuse.
-    try{
-      if(!(await env.DOCUMENTS.head(prior.object_key)))
-        await env.DOCUMENTS.put(prior.object_key,bytes,{httpMetadata:{contentType:mime}});
-    }catch{bad('R2 原件缺失或补传失败，未确认附件复用成功','R2_REPAIR_FAILED',503);}
+    await ensureStoredOriginal(env,p,{id:prior.object_id,object_key:prior.object_key,sha256:digest,mime},bytes,
+      {documentId:id,attachmentId:prior.id});
     return json({ok:true,reused:true,attachment_id:prior.id});
   }
   const count=await first(env.DB,'SELECT COUNT(*) n FROM attachments WHERE document_id=?',id);
@@ -52,10 +88,7 @@ export async function attachPage(request,env,p,id){
     doc.owner_id,digest,mime,quality);
   const now=isoNow();
   if(obj){
-    try{
-      if(!(await env.DOCUMENTS.head(obj.object_key)))
-        await env.DOCUMENTS.put(obj.object_key,bytes,{httpMetadata:{contentType:mime}});
-    }catch{bad('旧扫描页原件丢失且补传失败，未创建新附件','R2_REPAIR_FAILED',503);}
+    await ensureStoredOriginal(env,p,{...obj,sha256:digest,mime},bytes);
   }
   if(!obj){
     const oid=randomToken(16),key=`${doc.owner_id}/${randomToken(20)}`;

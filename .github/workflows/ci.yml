@@ -1,4 +1,4 @@
-name: Pre-merge CI (Cloudflare handles main deployment)
+name: Pre-merge CI (tests and build only)
 on:
   pull_request:
 concurrency:

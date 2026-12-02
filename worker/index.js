@@ -3,7 +3,7 @@ import { parseJapaneseText,extractCampaignActionHints,medicalAppointmentTaskSugg
 import { inferSbiInvestmentKind } from '../shared/sbi-investment.js';
 import {isSalaryDepositNotice,commerceOrderAmount} from './payment-notices.js';
 import { deliveryTaskSuggestion } from './delivery-task.js';
-import { json, failure, readJson, bad, validString } from './http.js';
+import { json, failure, readJson, readFormData, bad, validString } from './http.js';
 import { attachmentTrash, attachmentRestore, attachmentDelete, attachmentList } from './lifecycle.js';
 import { planBackup, exportBackup, previewImport, confirmImport } from './backup.js';
 import { restoreUpload, backupOriginal } from './restore.js';
@@ -24,7 +24,7 @@ import {analyzeDocumentAi,getDocumentAiCache} from './intelligence.js';
 import {geminiQuotaUsage} from './gemini-budget.js';
 import {enqueueDocumentAi,processDocumentAiJob,getDocumentAiJob,runDueDocumentAiJobs} from './ai-jobs.js';
 import { calendarStatus,createCalendarSubscription,revokeCalendarSubscription,serveCalendar } from './calendar.js';
-import { attachPage,cleanupOrphans } from './upload.js';
+import { attachPage,cleanupOrphans,validSignature,ensureStoredOriginal } from './upload.js';
 import { validateOfficeBytes } from '../web/src/document-text.js';
 import {handleDocumentTranslation,documentTranslationBudgetUsage} from './document-translation.js';
 
@@ -221,7 +221,7 @@ function utilityLedgerLabel(text){
   if(/(?:水道料金|水道局)/.test(text))return '水道料金';
   return '電気料金';
 }
-async function analyzeStored(env,doc,force=false){
+async function analyzeStored(env,doc,force=false,sourceUpdate=null){
   if(doc.analysis_status==='needs_review' && !force)return {cached:true};
   if(doc.import_mode==='analyze_only')bad('仅分析内容不长期保存');
   // This is the final guard across ALL callers, not just the source-text editor.
@@ -229,46 +229,82 @@ async function analyzeStored(env,doc,force=false){
   const emitted=await dbFirst(env.DB,`SELECT COUNT(*) count FROM integration_links
     WHERE candidate_id IN (SELECT id FROM action_candidates WHERE document_id=?)
       AND attempt_count>0`,doc.id);
-  const approvalHistory=await dbFirst(env.DB,'SELECT 1 AS linked FROM document_member_sync_intents WHERE document_id=? LIMIT 1',doc.id);
+  const approvalHistory=await dbFirst(env.DB,`SELECT 1 AS linked FROM document_member_sync_intents WHERE document_id=?
+    UNION ALL SELECT 1 FROM document_member_execution_reservations WHERE document_id=?
+    UNION ALL SELECT 1 FROM document_task_execution_reservations WHERE document_id=?
+    UNION ALL SELECT 1 FROM document_study_execution_reservations WHERE document_id=? LIMIT 1`,doc.id,doc.id,doc.id,doc.id);
   if(approvalHistory)bad('已存在审批快照，不能重新生成候选','APPROVAL_HISTORY_LOCKED',409);
   if(Number(emitted?.count||0)>0)
     bad('已尝试过跨应用联动，重新解析会更换候选幂等键；请保留已同步记录','INTEGRATION_HISTORY_LOCKED',409);
-  if(!doc.extracted_text_ja)bad('尚无可处理的日文文字。图片 OCR 未接入，请先粘贴文字','OCR_NOT_READY',422);
-  const oldCount=await dbFirst(env.DB,`SELECT COUNT(*) count FROM document_fields WHERE document_id=? AND review_state!='unreviewed'`,doc.id);
-  if(oldCount?.count>0)bad('已存在人工审核字段，不能直接覆盖','REVIEW_LOCKED',409);
-  const result=parseJapaneseText(doc.extracted_text_ja);
-  const now=isoNow();
-  const stmts=[
-    ['DELETE FROM integration_links WHERE candidate_id IN (SELECT id FROM action_candidates WHERE document_id=?)',doc.id],
-    ['DELETE FROM action_candidates WHERE document_id=?',doc.id],
-    ['DELETE FROM document_fields WHERE document_id=?',doc.id],
-    ['UPDATE documents SET category=?,summary_zh=?,explanation_zh=?,analysis_status=?,extraction_version=?,source_document_date=?,source_date_quote=?,updated_at=?,version=version+1 WHERE id=?',result.category,result.summary_zh,result.explanation_zh,result.analysis_status,'rules-v2',result.policyVersion.source_document_date,result.policyVersion.source_date_quote,now,doc.id]
+  const source=sourceUpdate?.text??doc.extracted_text_ja;
+  if(!source)bad('尚无可处理的日文文字，请先提取或粘贴文字','OCR_NOT_READY',422);
+  const reviewedWhere=sourceUpdate?"review_state IN ('confirmed','corrected')":"review_state!='unreviewed'";
+  const resetReviewed=sourceUpdate?.resetReviewed===true;
+  const oldCount=await dbFirst(env.DB,`SELECT COUNT(*) count FROM document_fields WHERE document_id=? AND ${reviewedWhere}`,doc.id);
+  if(oldCount?.count>0&&!resetReviewed)bad('已存在人工审核字段，不能直接覆盖','REVIEW_LOCKED',409);
+  const result=parseJapaneseText(source);
+  const visibility=sourceUpdate?.visibility??doc.visibility;
+  const now=isoNow(),claimId=randomToken(16);
+  // The audit row is also a transaction-local proof that THIS request won
+  // the version check. A losing batch must not reuse another request's version
+  // increment or treat a zero-row DELETE as permission for the next INSERT.
+  const gate='EXISTS (SELECT 1 FROM audit_events WHERE id=?)';
+  const insert=(table,columns,values)=>[
+    `INSERT INTO ${table}(${columns}) SELECT ${values.map(()=>'?').join(',')} WHERE ${gate}`,
+    ...values,claimId
   ];
-  for(const f of result.fields){stmts.push(['INSERT INTO document_fields(id,document_id,field_key,normalized_value,value_type,original_currency,source_quote,review_state,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',randomToken(16),doc.id,f.field_key,f.normalized_value,f.value_type,f.original_currency||null,f.source_quote,f.review_state,now]);}
+  const stmts=[
+    [`UPDATE documents SET extracted_text_ja=?,visibility=?,category=?,summary_zh=?,explanation_zh=?,analysis_status=?,
+      extraction_version=?,source_document_date=?,source_date_quote=?,updated_at=?,version=version+1
+      WHERE id=? AND owner_id=? AND lifecycle='active' AND version=?
+      AND NOT EXISTS (SELECT 1 FROM integration_links l JOIN action_candidates c ON c.id=l.candidate_id
+        WHERE c.document_id=documents.id AND (l.attempt_count>0 OR l.state IN ('sending','synced','linked_existing','failed')))
+      AND NOT EXISTS (SELECT 1 FROM document_member_sync_intents WHERE document_id=documents.id)
+      AND NOT EXISTS (SELECT 1 FROM document_member_execution_reservations WHERE document_id=documents.id)
+      AND NOT EXISTS (SELECT 1 FROM document_task_execution_reservations WHERE document_id=documents.id)
+      AND NOT EXISTS (SELECT 1 FROM document_study_execution_reservations WHERE document_id=documents.id)
+      AND (?=1 OR NOT EXISTS (SELECT 1 FROM document_fields WHERE document_id=documents.id AND ${reviewedWhere}))`,
+      source,visibility,result.category,result.summary_zh,result.explanation_zh,result.analysis_status,'rules-v2',
+      result.policyVersion.source_document_date,result.policyVersion.source_date_quote,now,doc.id,doc.owner_id,doc.version,resetReviewed?1:0],
+    [`INSERT INTO audit_events(id,actor_user_id,kind,entity_type,entity_id,created_at)
+      SELECT ?,?,?,'document',?,? WHERE changes()=1`,
+      claimId,doc.owner_id,sourceUpdate?'document_source_updated':'document_analyzed',doc.id,now],
+    [`DELETE FROM integration_links WHERE candidate_id IN (SELECT id FROM action_candidates WHERE document_id=?) AND ${gate}`,doc.id,claimId],
+    [`DELETE FROM action_candidates WHERE document_id=? AND ${gate}`,doc.id,claimId],
+    [`DELETE FROM document_fields WHERE document_id=? AND ${gate}`,doc.id,claimId]
+  ];
+  for(const f of result.fields)stmts.push(insert('document_fields',
+    'id,document_id,field_key,normalized_value,value_type,original_currency,source_quote,review_state,updated_at',
+    [randomToken(16),doc.id,f.field_key,f.normalized_value,f.value_type,f.original_currency||null,f.source_quote,f.review_state,now]));
+  const addCandidate=(kind,payload)=>stmts.push(insert('action_candidates',
+    'id,document_id,candidate_kind,payload_json,created_at,updated_at',
+    [randomToken(16),doc.id,kind,JSON.stringify(payload),now,now]));
   const amount=result.fields.find(f=>f.field_key==='net_salary'||f.field_key==='amount_jpy');
-  const orderAmount=result.category==='shopping'?commerceOrderAmount(doc.extracted_text_ja):null;
+  const orderAmount=result.category==='shopping'?commerceOrderAmount(source):null;
   if(amount && (orderAmount?.normalized_value===amount.normalized_value || !['bank','topup','travel','hotel','shopping','delivery','medical','policy','terms','manual','campaign'].includes(result.category))){
     const merchant=result.fields.find(f=>f.field_key==='merchant');
     const kind=result.category==='salary'?'income':inferSbiInvestmentKind(merchant?.normalized_value)?'transfer':'expense';
     const stamp=result.fields.find(f=>['transaction_at','transaction_date'].includes(f.field_key));
     const note=result.category==='shopping'?'购物订单金额（已扣除优惠）；请核对实际付款、支付卡片及是否已有信用卡消费记录，避免重复记账':result.category==='card_spend'?'信用卡单笔消费通知，需核对卡片、交易状态及是否已记账':'必须人工确认实际到账/付款并防重';
-    stmts.push(['INSERT INTO action_candidates(id,document_id,candidate_kind,payload_json,created_at,updated_at) VALUES(?,?,?,?,?,?)',randomToken(16),doc.id,'finance',
-      JSON.stringify({kind,amount_jpy:Number(amount.normalized_value),currency:'JPY',payment_confirmed:false,category:result.category,
-        transaction_date:stamp?.normalized_value?.slice(0,10)||null,
-        transaction_at:stamp?.value_type==='datetime'?stamp.normalized_value:null,
-        payment_source_hint:result.category==='card_spend'&&/Olive/i.test(doc.extracted_text_ja.normalize('NFKC'))?'Olive':null,
-        merchant:merchant?.normalized_value||(result.category==='utility'?utilityLedgerLabel(doc.extracted_text_ja):null),note}),now,now]);
+    addCandidate('finance',{kind,amount_jpy:Number(amount.normalized_value),currency:'JPY',payment_confirmed:false,category:result.category,
+      transaction_date:stamp?.normalized_value?.slice(0,10)||null,
+      transaction_at:stamp?.value_type==='datetime'?stamp.normalized_value:null,
+      payment_source_hint:result.category==='card_spend'&&/Olive/i.test(source.normalize('NFKC'))?'Olive':null,
+      merchant:merchant?.normalized_value||(result.category==='utility'?utilityLedgerLabel(source):null),note});
   }
   const due=result.fields.find(f=>f.field_key==='due_date'&&!f.source_quote?.startsWith('年份自动补全'));
-  const deliveryTask=deliveryTaskSuggestion(result,doc.extracted_text_ja,{visibility:doc.visibility});
-  const appointmentTask=medicalAppointmentTaskSuggestion(result,doc.extracted_text_ja,{visibility:doc.visibility})||utilityMeterTaskSuggestion(result,{visibility:doc.visibility});
-  if(deliveryTask){stmts.push(['INSERT INTO action_candidates(id,document_id,candidate_kind,payload_json,created_at,updated_at) VALUES(?,?,?,?,?,?)',randomToken(16),doc.id,'homeflow_task',JSON.stringify(deliveryTask),now,now]);}
-  else if(appointmentTask){stmts.push(['INSERT INTO action_candidates(id,document_id,candidate_kind,payload_json,created_at,updated_at) VALUES(?,?,?,?,?,?)',randomToken(16),doc.id,'homeflow_task',JSON.stringify(appointmentTask),now,now]);}
-  else if(due){stmts.push(['INSERT INTO action_candidates(id,document_id,candidate_kind,payload_json,created_at,updated_at) VALUES(?,?,?,?,?,?)',randomToken(16),doc.id,'homeflow_task',JSON.stringify({title:`确认：${doc.title.slice(0,40)}`,due_on:due.normalized_value,visibility:doc.visibility,requires_confirmation:true}),now,now]);}
-  for(const v of result.vocabulary){stmts.push(['INSERT INTO action_candidates(id,document_id,candidate_kind,payload_json,created_at,updated_at) VALUES(?,?,?,?,?,?)',randomToken(16),doc.id,'vocabulary',JSON.stringify({term:v.term,reading:v.reading,meaning_zh:v.meaning_zh,language:'ja',source:'rules-v1',requires_privacy_review:true}),now,now]);}
-  await batch(env.DB,stmts);
+  const deliveryTask=deliveryTaskSuggestion(result,source,{visibility});
+  const appointmentTask=medicalAppointmentTaskSuggestion(result,source,{visibility})||utilityMeterTaskSuggestion(result,{visibility});
+  if(deliveryTask)addCandidate('homeflow_task',deliveryTask);
+  else if(appointmentTask)addCandidate('homeflow_task',appointmentTask);
+  else if(due)addCandidate('homeflow_task',{title:`确认：${doc.title.slice(0,40)}`,due_on:due.normalized_value,visibility,requires_confirmation:true});
+  for(const v of result.vocabulary)addCandidate('vocabulary',{term:v.term,reading:v.reading,meaning_zh:v.meaning_zh,language:'ja',source:'rules-v1',requires_privacy_review:true});
+  const changed=await batch(env.DB,stmts);
+  if(changed[0]?.meta?.changes!==1||changed[1]?.meta?.changes!==1)
+    bad('文书、审核或联动状态已变化，请刷新后重试','VERSION_CONFLICT',409);
   return {cached:false,result};
 }
+
 async function analyzeIfEnabled(env,doc,ctx){
   try{
     const result=await enqueueDocumentAi(env,doc);
@@ -287,7 +323,7 @@ function verifyDocumentAiChoice(provider,geminiConsent){
   return selected;
 }
 async function handleImportText(request,env,p,ctx){
-  const data=await readJson(request);
+  const data=await readJson(request,410000);
   const provider=verifyDocumentAiChoice(data.ai_provider,data.gemini_consent);
   if(!validString(data?.text,100000)||!['text','mail_forward','gmail','google_drive','local_file'].includes(data.source_type)||!['analyze_only','summary'].includes(data.retention))bad('文字、来源或保存方式无效');
   if(data.visibility && !['private','shared'].includes(data.visibility))bad('可见范围无效');
@@ -311,10 +347,7 @@ async function handleImportText(request,env,p,ctx){
   return json({ok:true,saved:true,reused:false,document_id:id,ai_status:ai.ai_status},201);
 }
 function fileSignature(mime,bytes){
-  if(mime==='image/jpeg')return bytes[0]===0xff&&bytes[1]===0xd8&&bytes[2]===0xff;
-  if(mime==='image/png')return bytes.slice(0,8).every((b,i)=>b===[137,80,78,71,13,10,26,10][i]);
-  if(mime==='image/webp')return new TextDecoder().decode(bytes.slice(0,4))==='RIFF'&&new TextDecoder().decode(bytes.slice(8,12))==='WEBP';
-  if(mime==='application/pdf')return new TextDecoder().decode(bytes.slice(0,5))==='%PDF-';
+  if(validSignature(mime,bytes))return true;
   if(mime==='application/vnd.openxmlformats-officedocument.wordprocessingml.document'||mime==='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'||mime==='application/vnd.openxmlformats-officedocument.presentationml.presentation'){
     if(bytes[0]!==80||bytes[1]!==75||bytes[2]!==3||bytes[3]!==4)return false;
     return true; // Validate ZIP directory, XML and CRC before R2 PUT.
@@ -324,8 +357,10 @@ function fileSignature(mime,bytes){
 async function handleFileImport(request,env,p,ctx){
   requireBinding(env,'DOCUMENTS');
   const len=Number(request.headers.get('Content-Length')||0);
-  if(len>MAX_FILE_BYTES+10000)bad('文件超出 8MB 限制','FILE_TOO_LARGE',413);
-  const form=await request.formData(),file=form.get('file');
+  // Permit the already-supported 100,000-character extracted text alongside
+  // an 8 MiB file, while bounding all multipart fields before parsing.
+  if(len>MAX_FILE_BYTES+410000)bad('文件和表单超出上传限制','FILE_TOO_LARGE',413);
+  const form=await readFormData(request,MAX_FILE_BYTES+410000),file=form.get('file');
   const provider=verifyDocumentAiChoice(form.get('ai_provider'),form.get('gemini_consent')==='true');
   if(!file||typeof file.arrayBuffer!=='function'||file.size<=0||file.size>MAX_FILE_BYTES)bad('请选择不超过 8MB 的文件');
   if(form.get('retention')!=='original')bad('文件上传仅支持明确选择保存原件，普通分析请粘贴可复制文字');
@@ -353,17 +388,15 @@ async function handleFileImport(request,env,p,ctx){
   const existingDoc=await dbFirst(env.DB,`SELECT id FROM documents WHERE owner_id=? AND content_sha256=? AND lifecycle='active'`,p.user_id,sha);
   if(existingDoc){
     // Explicit reupload provides SHA-verified bytes; D1 alone is not proof of R2 storage.
-    const previous=await dbFirst(env.DB,`SELECT o.object_key,o.state FROM attachments a
+    const previous=await dbFirst(env.DB,`SELECT o.id,o.object_key,o.state,a.id attachment_id FROM attachments a
       JOIN storage_objects o ON o.id=a.object_id
       WHERE a.document_id=? AND a.state='active' AND o.owner_id=?
         AND o.sha256=? AND o.mime=? ORDER BY a.sort_order LIMIT 1`,
       existingDoc.id,p.user_id,sha,mime);
     if(!previous||previous.state!=='ready')
       bad('文书已存在，但原件引用已删除或正在清理；请进入文书重新添加附件','ORIGINAL_RELINK_REQUIRED',409);
-    try{
-      if(!(await env.DOCUMENTS.head(previous.object_key)))
-        await env.DOCUMENTS.put(previous.object_key,bytes,{httpMetadata:{contentType:mime}});
-    }catch{bad('R2 原件缺失且补传失败，未确认重复文件成功','R2_REPAIR_FAILED',503);}
+    await ensureStoredOriginal(env,p,{...previous,sha256:sha,mime},bytes,
+      {documentId:existingDoc.id,attachmentId:previous.attachment_id});
     return json({ok:true,reused:true,document_id:existingDoc.id});
   }
   const quality='web-upload-v1',existingObj=await dbFirst(env.DB,`SELECT * FROM storage_objects WHERE owner_id=? AND sha256=? AND mime=? AND quality_profile=? AND state='ready'`,p.user_id,sha,mime,quality);
@@ -371,10 +404,7 @@ async function handleFileImport(request,env,p,ctx){
   const label=String(file.name||'文书原件').replace(/[\x00-\x1f]/g,'').slice(0,150);
   if(existingObj){
     // A ready row can outlive its object after partial failure: repair exact key.
-    try{
-      if(!(await env.DOCUMENTS.head(key)))
-        await env.DOCUMENTS.put(key,bytes,{httpMetadata:{contentType:mime}});
-    }catch{bad('历史原件缺失且 R2 补传失败，未建立新文书引用','R2_REPAIR_FAILED',503);}
+    await ensureStoredOriginal(env,p,existingObj,bytes);
   }
   if(!existingObj){
     await dbRun(env.DB,'INSERT INTO storage_objects(id,owner_id,bucket,object_key,sha256,bytes,mime,quality_profile,state,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)',oid,p.user_id,env.R2_BUCKET_NAME||'private',key,sha,bytes.length,mime,quality,'uploading',now,now);
@@ -983,8 +1013,10 @@ ELSE 'unreviewed' END review_status,
     }
     if(method==='PATCH'&&rest==='source-text'){
       const d=await ownedDocument(env.DB,id,p,'active');
-      const body=await readJson(request,110000);
+      const body=await readJson(request,410000);
       if(!validString(body.text,100000))bad('请输入可核验的日文文字');
+      if(body.version!==undefined&&(!Number.isSafeInteger(body.version)||body.version!==d.version))
+        bad('文书已被其他设备修改，请刷新后重新编辑','VERSION_CONFLICT',409);
       const confirmed=await dbFirst(env.DB,"SELECT COUNT(*) count FROM document_fields WHERE document_id=? AND review_state IN ('confirmed','corrected')",id);
       // Even a failed response may hide a successful remote write. Never regenerate
       // candidate IDs after the first integration attempt, or retries could create
@@ -996,18 +1028,14 @@ ELSE 'unreviewed' END review_status,
       if(confirmed.count>0&&!body.confirm_reset_review)bad('已有人工核对字段，覆盖原文将清除现有审核，请再次确认','REVIEW_RESET_REQUIRED',409);
       // Only user-visible local candidates may be regenerated. Keep the source
       // and its reviewed fields consistent by using a D1 batch transaction.
-      const now=isoNow();
       // Replacing the entire source can turn a harmless shared item into a
       // salary/medical/identity document. Revoke sharing in the same D1 batch.
       const nextSource=body.text.trim();
       const nextType=parseJapaneseText(nextSource).category;
       const nextVisibility=requiresPrivateDefault(nextType,nextSource)?'private':d.visibility;
-      await batch(env.DB,[
-        ['DELETE FROM document_fields WHERE document_id=?',id],
-        ["UPDATE documents SET extracted_text_ja=?,visibility=?,analysis_status='draft',updated_at=?,version=version+1 WHERE id=? AND owner_id=?",nextSource,nextVisibility,now,id,p.user_id]
-      ]);
-      const updated=await ownedDocument(env.DB,id,p,'active');
-      const result=await analyzeStored(env,updated,true);
+      const result=await analyzeStored(env,d,true,{
+        text:nextSource,visibility:nextVisibility,resetReviewed:body.confirm_reset_review===true
+      });
       return json({ok:true,analysis_status:result.result?.analysis_status||'needs_review',fields:result.result?.fields||[],privacy_auto_private:nextVisibility==='private'&&d.visibility==='shared',message:'文字已保存为待人工核对的分析结果'});
     }
     if(method==='POST'&&rest==='topup/prepare'){
@@ -1091,10 +1119,14 @@ ELSE 'unreviewed' END review_status,
       const nextVisibility=requiresPrivateDefault(nextCategory,doc.extracted_text_ja)?'private':doc.visibility;
       const manualSalary=existing.find(x=>x.field_key==='net_salary'&&x.review_state==='corrected'&&parsed.category==='salary');
       const explanation=manualSalary?parsed.explanation_zh+'\n金额说明：已根据银行明细人工填写工资金额，原文未提供此数额，请在字段中核对。':parsed.explanation_zh;
-      const statements=[['UPDATE documents SET summary_zh=?,explanation_zh=?,category=?,visibility=?,extraction_version=?,updated_at=?,version=version+1 WHERE id=? AND owner_id=? AND lifecycle=?',
-        parsed.summary_zh,explanation,nextCategory,nextVisibility,'rules-v4-payments',now,id,p.user_id,'active']];
-      for(const f of added)statements.push(['INSERT INTO document_fields(id,document_id,field_key,normalized_value,value_type,original_currency,source_quote,review_state,updated_at) VALUES(?,?,?,?,?,?,?,?,?)',
-        randomToken(16),id,f.field_key,f.normalized_value,f.value_type,f.original_currency||null,f.source_quote,f.review_state,now]);
+      const claimId=randomToken(16);
+      const gate='EXISTS (SELECT 1 FROM audit_events WHERE id=?)';
+      const statements=[['UPDATE documents SET summary_zh=?,explanation_zh=?,category=?,visibility=?,extraction_version=?,updated_at=?,version=version+1 WHERE id=? AND owner_id=? AND lifecycle=? AND version=? AND extracted_text_ja=?',
+        parsed.summary_zh,explanation,nextCategory,nextVisibility,'rules-v4-payments',now,id,p.user_id,'active',doc.version,doc.extracted_text_ja],
+        [`INSERT INTO audit_events(id,actor_user_id,kind,entity_type,entity_id,created_at)
+          SELECT ?,?,'document_reinterpreted','document',?,? WHERE changes()=1`,claimId,p.user_id,id,now]];
+      for(const f of added)statements.push(['INSERT INTO document_fields(id,document_id,field_key,normalized_value,value_type,original_currency,source_quote,review_state,updated_at) SELECT ?,?,?,?,?,?,?,?,? WHERE '+gate,
+        randomToken(16),id,f.field_key,f.normalized_value,f.value_type,f.original_currency||null,f.source_quote,f.review_state,now,claimId]);
       // Legacy bank-labelled card/utility notices may receive one missing expense
       // candidate. Keep reviewed values and any existing sync/idempotency ID.
       const shoppingAmount=parsed.category==='shopping'&&nextCategory==='shopping'?commerceOrderAmount(doc.extracted_text_ja):null;
@@ -1106,8 +1138,8 @@ ELSE 'unreviewed' END review_status,
       if(shoppingAmount&&previousAmount?.review_state==='unreviewed'&&previousAmount.normalized_value!==shoppingAmount.normalized_value){
         statements.push([`UPDATE document_fields SET normalized_value=?,source_quote=?,updated_at=?
           WHERE document_id=? AND field_key='amount_jpy' AND review_state='unreviewed' AND normalized_value=?
-          AND NOT EXISTS (SELECT 1 FROM action_candidates WHERE document_id=? AND candidate_kind='finance')`,
-          shoppingAmount.normalized_value,shoppingAmount.source_quote,now,id,previousAmount.normalized_value,id]);
+          AND NOT EXISTS (SELECT 1 FROM action_candidates WHERE document_id=? AND candidate_kind='finance') AND ${gate}`,
+          shoppingAmount.normalized_value,shoppingAmount.source_quote,now,id,previousAmount.normalized_value,id,claimId]);
       }
       const usableAmount=invoiceAmount&&(!previousAmount||(previousAmount.review_state!=='rejected'&&(previousAmount.normalized_value===invoiceAmount.normalized_value||(shoppingAmount&&previousAmount.review_state==='unreviewed'))));
       if(usableAmount){
@@ -1115,13 +1147,13 @@ ELSE 'unreviewed' END review_status,
         const date=parsed.fields.find(x=>x.field_key==='transaction_at'||x.field_key==='transaction_date');
         statements.push([`INSERT INTO action_candidates(id,document_id,candidate_kind,payload_json,created_at,updated_at)
           SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM action_candidates WHERE document_id=? AND candidate_kind='finance')
-          AND EXISTS (SELECT 1 FROM document_fields WHERE document_id=? AND field_key='amount_jpy' AND normalized_value=? AND review_state!='rejected')`,
+          AND EXISTS (SELECT 1 FROM document_fields WHERE document_id=? AND field_key='amount_jpy' AND normalized_value=? AND review_state!='rejected') AND ${gate}`,
           randomToken(16),id,'finance',JSON.stringify({kind:'expense',amount_jpy:Number(invoiceAmount.normalized_value),currency:'JPY',
             category:parsed.category,payment_confirmed:false,transaction_date:date?.normalized_value?.slice(0,10)||null,
             transaction_at:date?.value_type==='datetime'?date.normalized_value:null,
             payment_source_hint:parsed.category==='card_spend'&&/Olive/i.test(doc.extracted_text_ja.normalize('NFKC'))?'Olive':null,
             merchant:merchant?.normalized_value||(parsed.category==='utility'?utilityLedgerLabel(doc.extracted_text_ja):null),
-            note:parsed.category==='shopping'?'购物订单金额（已扣除优惠）；请核对实际付款、支付卡片及是否已有信用卡消费记录，避免重复记账':parsed.category==='utility'?'公共料金账单仅确认应缴金额，尚未证明实际扣款；优先同步为定期费用待确认草稿，避免重复支出':'信用卡消费通知，核对金额、卡片、是否已入账，避免与月度账单重复记账'}),now,now,id,id,invoiceAmount.normalized_value]);
+            note:parsed.category==='shopping'?'购物订单金额（已扣除优惠）；请核对实际付款、支付卡片及是否已有信用卡消费记录，避免重复记账':parsed.category==='utility'?'公共料金账单仅确认应缴金额，尚未证明实际扣款；优先同步为定期费用待确认草稿，避免重复支出':'信用卡消费通知，核对金额、卡片、是否已入账，避免与月度账单重复记账'}),now,now,id,id,invoiceAmount.normalized_value,claimId]);
       }
       // Backfill one missing *future* delivery suggestion for an old imported mail.
       // Do not recreate existing linked task IDs or override a rejected/corrected date.
@@ -1134,8 +1166,8 @@ ELSE 'unreviewed' END review_status,
       const proposed=(canSuggest?deliveryTaskSuggestion(parsed,doc.extracted_text_ja,{visibility:nextVisibility}):null)||
         (canSuggestMeter?utilityMeterTaskSuggestion(parsed,{visibility:nextVisibility}):null);
       if(proposed)statements.push([`INSERT INTO action_candidates(id,document_id,candidate_kind,payload_json,created_at,updated_at)
-        SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM action_candidates WHERE document_id=? AND candidate_kind='homeflow_task')`,
-        randomToken(16),id,'homeflow_task',JSON.stringify(proposed),now,now,id]);
+        SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM action_candidates WHERE document_id=? AND candidate_kind='homeflow_task') AND ${gate}`,
+        randomToken(16),id,'homeflow_task',JSON.stringify(proposed),now,now,id,claimId]);
       else {
         // Backfill an older document's full, reviewable deadline exactly once.
         // An inferred year, rejected field or existing candidate stays untouched.
@@ -1144,15 +1176,17 @@ ELSE 'unreviewed' END review_status,
         if(due&&due.review_state!=='rejected'&&validCivilDate(String(due.normalized_value||''))&&
             !String(due.source_quote||'').startsWith('年份自动补全')){
           statements.push([`INSERT INTO action_candidates(id,document_id,candidate_kind,payload_json,created_at,updated_at)
-            SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM action_candidates WHERE document_id=? AND candidate_kind='homeflow_task')`,
+            SELECT ?,?,?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM action_candidates WHERE document_id=? AND candidate_kind='homeflow_task') AND ${gate}`,
             randomToken(16),id,'homeflow_task',JSON.stringify({
               title:(nextCategory==='campaign'?'活动截止提醒：':'确认：')+doc.title.slice(0,40),
               due_on:due.normalized_value,visibility:nextVisibility,requires_confirmation:true,
               date_field_key:'due_date'
-            }),now,now,id]);
+            }),now,now,id,claimId]);
         }
       }
-      await batch(env.DB,statements);
+      const changed=await batch(env.DB,statements);
+      if(changed[0]?.meta?.changes!==1||changed[1]?.meta?.changes!==1)
+        bad('文书已由其他操作更新，请刷新后重新解读','VERSION_CONFLICT',409);
       return json({ok:true,added_fields:added.length,preserved_fields:existing.length,
         privacy_auto_private:doc.visibility==='shared'&&nextVisibility==='private',
         remote_integrations_unchanged:true});

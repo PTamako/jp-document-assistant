@@ -4,6 +4,7 @@
 // HomeFlow receives an opaque candidate ID, never a private vocabulary term.
 import {openDocumentIntent,documentIntentKeyReady} from './document-intent-crypto.js';
 import {hashString,randomToken,isoNow} from './security.js';
+import {readText} from './http.js';
 
 const hex=/^[a-f0-9]{64}$/i,id32=/^[a-f0-9]{32}$/i;
 const uuid=/^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
@@ -37,7 +38,7 @@ async function signed(req,secret,client,domain,keys){
   signature=req.headers.get('x-approval-signature')||'';
  if(!/^\d{13}$/.test(stamp)||Math.abs(Date.now()-Number(stamp))>300000||
   !hex.test(signature))return null;
- let raw,b;try{raw=await req.text();if(raw.length>2500)return null;b=JSON.parse(raw)}
+ let raw,b;try{raw=await readText(req,10000);if(raw.length>2500)return null;b=JSON.parse(raw)}
  catch{return null}
  if(!exact(b,keys)||!uuid.test(b.request_id)||!id32.test(b.resource_id)||
   !hex.test(b.payload_sha256)||typeof b.household_id!=='string'||
@@ -102,7 +103,7 @@ async function proof(env,b){
     'x-approval-signature':await hmac(env.DOCUMENT_APPROVAL_VERIFICATION_SECRET,
      'jpda:execution-proof',stamp,raw)},body:raw}));
   if(response.status!==200||response.headers.has('location'))return false;
-  const text=await response.text();if(text.length>2300)return false;
+  const text=await readText(response,9200);if(text.length>2300)return false;
   const v=JSON.parse(text);
   return v.ok===true&&v.verified===true&&v.execution_authorized===true&&
    v.execution_status==='executing'&&v.source_app==='jp-document-assistant'&&
@@ -176,7 +177,7 @@ async function target(env,mode,b,snapshot){
     'x-approval-signature':await hmac(env.DOCUMENT_STUDY_TARGET_SECRET,
      'jpda:study-'+mode,stamp,raw)},body:raw}));
   if(response.status!==200||response.headers.has('location'))return null;
-  const text=await response.text();if(text.length>2300)return null;
+  const text=await readText(response,9200);if(text.length>2300)return null;
   const r=JSON.parse(text);
   return r.ok===true&&r.applied===true&&r.approval_id===b.request_id&&
    r.candidate_id===b.resource_id&&r.household_id===b.household_id&&

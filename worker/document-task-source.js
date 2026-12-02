@@ -3,6 +3,7 @@
 // HomeFlow transaction kernel may post after a fresh leased source proof.
 import {openDocumentIntent,documentIntentKeyReady} from './document-intent-crypto.js';
 import {hashString,randomToken,isoNow} from './security.js';
+import {readText} from './http.js';
 
 const hex=/^[a-f0-9]{64}$/i, id32=/^[a-f0-9]{32}$/i;
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -29,7 +30,7 @@ async function body(req,secret,domain,expected){
  const stamp=req.headers.get('x-approval-timestamp');
  const signature=req.headers.get('x-approval-signature');
  if(!/^\d{13}$/.test(stamp||'')||Math.abs(Date.now()-Number(stamp))>300000||!hex.test(signature||''))return null;
- let raw,b;try{raw=await req.text();if(raw.length>2100)return null;b=JSON.parse(raw)}catch{return null}
+ let raw,b;try{raw=await readText(req,8400);if(raw.length>2100)return null;b=JSON.parse(raw)}catch{return null}
  if(!exact(b,expected)||!same(await mac(secret,domain,stamp,raw),signature)||
   !uuid.test(b.request_id)||!id32.test(b.resource_id)||!hex.test(b.payload_sha256)||
   typeof b.household_id!=='string'||!b.household_id||b.household_id.length>128||
@@ -99,7 +100,7 @@ async function approvedLease(env,b){
     'x-approval-signature':await mac(env.DOCUMENT_APPROVAL_VERIFICATION_SECRET,
      'jpda:execution-proof',stamp,raw)},body:raw}));
   if(response.status!==200||response.headers.has('location'))return false;
-  const text=await response.text();if(text.length>1900)return false;
+  const text=await readText(response,7600);if(text.length>1900)return false;
   const v=JSON.parse(text);
   return v.ok===true&&v.verified===true&&v.execution_authorized===true&&
    v.execution_status==='executing'&&v.source_app==='jp-document-assistant'&&
