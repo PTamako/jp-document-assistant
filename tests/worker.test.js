@@ -8,7 +8,7 @@ import { inferSbiInvestmentKind } from '../shared/sbi-investment.js';
 import {geminiQuotaSlots,GEMINI_MODEL} from '../worker/gemini-budget.js';
 import {hmacHex} from '../worker/security.js';
 import {createZip} from '../web/src/zip.js';
-import {readBackup,restoreBatch} from '../web/src/backup-client.js';
+import {exportBatch,readBackup,restoreBatch} from '../web/src/backup-client.js';
 import {readLocalText} from '../web/src/mail-import.js';
 
 if (!globalThis.crypto) globalThis.crypto=webcrypto;
@@ -1009,6 +1009,95 @@ test('ZIP + original R2 roundtrip restores missing originals without duplicating
   assert.deepEqual(target._blobs.get(key),bytes);
 });
 
+
+test('encrypted backup export restores verified metadata and original bytes into a fresh household',async t=>{
+  const source=makeEnv(),owner=await boot(source);
+  const target=makeEnv(),restoreOwner=await boot(target);
+  t.after(()=>{source.DB.sql.close();target.DB.sql.close();});
+  const bytes=new Uint8Array([255,216,255,224,24,35,46,57]);
+  const form=new FormData();
+  form.append('file',new File([bytes],'isolated-demo.jpg',{type:'image/jpeg'}));
+  form.append('retention','original');
+  const imported=await req(source,'/api/documents/import/file',{method:'POST',...auth(owner),form});
+  assert.equal(imported.response.status,201);
+  const invite=await req(source,'/api/household/invites',{method:'POST',...auth(owner),data:{invitee_email:'fixture-partner@example.invalid'}});
+  assert.equal(invite.response.status,201);
+  const joined=await req(source,'/api/household/join',{method:'POST',data:{
+    invite_token:invite.data.invite_token,email:'fixture-partner@example.invalid',password:'fixture-partner-password',display_name:'Test partner'
+  }});
+  assert.equal(joined.response.status,201);
+  const otherDoc=await req(source,'/api/documents/import/text',{method:'POST',
+    cookie:joined.response.headers.get('set-cookie').split(';')[0],csrf:joined.data.csrf_token,
+    data:{title:'Another private document',text:'これはローカルのテスト文書です。',retention:'summary',source_type:'text'}});
+  assert.equal(otherDoc.response.status,201);
+  assert.equal(source.DB.sql.prepare('SELECT COUNT(*) n FROM documents').get().n,2);
+  function api(env,actor){
+    return async (path,options={})=>{
+      const isForm=options.body instanceof FormData;
+      const r=await req(env,path,{method:options.method||'GET',...auth(actor),
+        ...(isForm?{form:options.body}:{data:options.body})});
+      assert.ok(r.response.ok,`${path}: ${JSON.stringify(r.data)}`);
+      return r.data;
+    };
+  }
+  let downloaded, filename;
+  let originalReads=0;
+  t.mock.method(globalThis,'fetch',async (path,options)=>{
+    assert.match(path,/^\/api\/backups\/original\//);
+    assert.equal(options.credentials,'same-origin');
+    const r=await req(source,path,auth(owner));
+    assert.equal(r.response.status,200);
+    originalReads++;
+    return r.response;
+  });
+  t.mock.method(URL,'createObjectURL',blob=>{downloaded=blob;return 'blob:test';});
+  const setTimeoutOriginal=globalThis.setTimeout;
+  t.mock.method(globalThis,'setTimeout',(callback,delay,...args)=>{
+    const timer=setTimeoutOriginal(callback,delay,...args);
+    if(delay===30000)timer.unref();
+    return timer;
+  });
+  const originalDocument=Object.getOwnPropertyDescriptor(globalThis,'document');
+  t.after(()=>{
+    if(originalDocument)Object.defineProperty(globalThis,'document',originalDocument);
+    else delete globalThis.document;
+  });
+  globalThis.document={createElement(tag){
+    assert.equal(tag,'a');
+    return {click(){filename=this.download;}};
+  }};
+  const password='local-only-test-passphrase';
+  const exported=await exportBatch(api(source,owner),{includes_originals:true,password});
+  assert.equal(exported.document_count,1);
+  assert.equal(exported.original_count,1);
+  assert.equal(exported.encrypted,true);
+  assert.match(filename,/\.jda$/);
+  assert.equal(originalReads,1);
+  const encrypted=new File([downloaded],filename,{type:downloaded.type});
+  await assert.rejects(()=>readBackup(encrypted,'bad-standalone-test-passphrase'),/密码错误/);
+  const backup=await readBackup(encrypted,password);
+  await restoreBatch(api(target,restoreOwner),backup,false);
+  assert.equal(target.DB.sql.prepare('SELECT COUNT(*) n FROM documents').get().n,0);
+  assert.equal(target._blobs.size,0);
+  const result=await restoreBatch(api(target,restoreOwner),backup,true);
+  assert.equal(result.metadata_restored,1);
+  assert.equal(result.originals_restored,1);
+  assert.deepEqual(result.failures,[]);
+  const targetApi=api(target,restoreOwner);
+  const restored=(await targetApi('/api/documents')).items[0];
+  assert.notEqual(restored.id,imported.data.document_id);
+  const detail=(await targetApi(`/api/documents/${restored.id}`)).document;
+  assert.equal(detail.attachments.length,1);
+  const original=await req(target,`/api/documents/${restored.id}/attachments/${detail.attachments[0].id}/content`,auth(restoreOwner));
+  assert.deepEqual(new Uint8Array(await original.response.arrayBuffer()),bytes);
+  const repeated=await restoreBatch(targetApi,backup,true);
+  assert.equal(repeated.metadata_restored,0);
+  assert.equal(repeated.already_existed,1);
+  assert.equal(repeated.already_restored_originals,1);
+  assert.deepEqual(repeated.failures,[]);
+  assert.equal(target._blobs.size,1);
+  assert.deepEqual(target.DB.sql.prepare('PRAGMA foreign_key_check').all(),[]);
+});
 
 test('HomeFlow delegated assignee explicitly carries bonus and synced status survives bridge disconnect',async()=>{
   const env=makeEnv(),owner=await boot(env);
