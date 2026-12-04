@@ -184,3 +184,81 @@ npm run dev
 
 本项目采用 MIT License，详情请查看仓库中的 LICENSE 文件。第三方素材和数据可能适用独立的授权条件。
 undefined
+
+## 四つのアプリの構成と連携
+
+文書助手は文書・OCR・翻訳・Google 連携を担当します。HomeFlow との署名付き API 連携、および知学への単語・例文同期は、対応する機能設定と Secret が有効な環境でのみ動作します。
+
+```mermaid
+flowchart TD
+  HF["HomeFlow<br/>中央 ID・家庭・タスク"]
+  KB["家計簿<br/>取引・カード・資産"]
+  DA["日本生活文書アシスタント<br/>文書・OCR・翻訳・Google"]
+  ZX["知学<br/>学習・問題集・語彙"]
+  HF -->|OAuth 2.0 + PKCE / SSO| KB
+  HF -->|OAuth 2.0 + PKCE / SSO| DA
+  HF -->|OAuth 2.0 + PKCE / SSO| ZX
+  KB -->|許可された読み取り専用データ| HF
+  DA -->|署名付き API / 対応機能のみ| HF
+  DA -->|単語・例文同期 / 対応機能のみ| ZX
+```
+
+### データとセキュリティの境界
+- 各アプリは独立した Worker / D1 / R2 と業務データを持ち、データベースを直接共有しません。連携は認証済み API、Cloudflare Service Binding、署名付きリクエストなど、個別に設定された経路を使用します。
+- SSO は OAuth 2.0 Authorization Code + PKCE（S256）による独自の本人確認連携です。汎用 OIDC（ID Token / JWKS）ではありません。Google OAuth は別の認可フローです。
+- SSO でログインできても、帳簿・文書・学習データへのアクセス権が自動付与されるわけではありません。各アプリが自分のセッション、ロール、データ権限を検証します。
+- 家計簿の SSO 応答は `ledger_access: false` を明示します。HomeFlow での表示連携は読み取り専用で、家計簿の書き込み権限とは別です。
+- 連携機能には対応する Service Binding、client 登録、環境変数 / Secret、機能フラグが必要です。コードが存在するだけで、任意のセルフホスト環境ですぐに連携するわけではありません。
+- 各アプリを単独でセルフホストする場合、不要な連携を無効化し、自分の Cloudflare リソースと Secret を設定してください。
+
+## Architecture and integration across the four apps
+
+The document assistant handles documents, OCR, translation, and Google integrations. Signed APIs to HomeFlow and vocabulary/example sync to Zhixue work only when the relevant feature flags and secrets are configured.
+
+```mermaid
+flowchart TD
+  HF["HomeFlow<br/>Identity / household / tasks"]
+  KB["Kakeibo<br/>Transactions / cards / assets"]
+  DA["JP Document Assistant<br/>Documents / OCR / translation / Google"]
+  ZX["Zhixue<br/>Study / questions / vocabulary"]
+  HF -->|OAuth 2.0 + PKCE / SSO| KB
+  HF -->|OAuth 2.0 + PKCE / SSO| DA
+  HF -->|OAuth 2.0 + PKCE / SSO| ZX
+  KB -->|Permitted read-only data| HF
+  DA -->|Signed API / when enabled| HF
+  DA -->|Vocabulary and examples / when enabled| ZX
+```
+
+### Data and security boundaries
+- Each app owns its Worker, D1/R2 storage, and business data. They do not share databases directly. Integrations use separately configured authenticated APIs, Cloudflare Service Bindings, or signed requests.
+- SSO is a custom identity flow based on OAuth 2.0 Authorization Code + PKCE (S256), not a general-purpose OIDC provider (no ID Token or JWKS). Google OAuth is a separate authorization flow.
+- Signing in does not automatically grant access to ledger, document, or study data. Each app validates its own session, role, and data permissions.
+- Kakeibo's SSO response explicitly sets `ledger_access: false`. HomeFlow's bookkeeping view is read-only and does not grant write access to Kakeibo.
+- Integrations require the relevant Service Bindings, registered clients, environment variables/secrets, and feature flags. The presence of code alone does not make integrations active in an arbitrary self-hosted deployment.
+- Disable unused integrations and configure your own Cloudflare resources and secrets when self-hosting an app independently.
+
+## 四个平台的架构与联动
+
+文书助手负责文书、OCR、翻译和 Google 服务。与 HomeFlow 的签名 API 联动、向知学同步单词和例句，都需要在对应功能开关及 Secret 配置完成后才会运行。
+
+```mermaid
+flowchart TD
+  HF["HomeFlow<br/>统一身份 / 家庭 / 任务"]
+  KB["家计簿<br/>交易 / 卡片 / 资产"]
+  DA["日本生活文书助手<br/>文书 / OCR / 翻译 / Google"]
+  ZX["知学<br/>学习 / 题库 / 词汇"]
+  HF -->|OAuth 2.0 + PKCE / SSO| KB
+  HF -->|OAuth 2.0 + PKCE / SSO| DA
+  HF -->|OAuth 2.0 + PKCE / SSO| ZX
+  KB -->|获准的只读数据| HF
+  DA -->|签名 API / 启用后| HF
+  DA -->|单词和例句同步 / 启用后| ZX
+```
+
+### 数据与安全边界
+- 每个平台拥有独立的 Worker、D1/R2 和业务数据，不直接共用数据库。平台间通过单独配置的认证 API、Cloudflare Service Binding 或签名请求通信。
+- SSO 使用 OAuth 2.0 Authorization Code + PKCE（S256）实现定制身份验证，并非通用 OIDC（不提供 ID Token / JWKS）。Google OAuth 是另一套独立授权流程。
+- SSO 登录成功不代表自动获得账本、文书或学习数据权限；每个平台仍需验证自己的会话、角色和数据访问权限。
+- 家计簿的 SSO 响应明确返回 `ledger_access: false`。HomeFlow 中的家计簿数据联动是只读的，不会授予家计簿写入权限。
+- 联动需要正确配置 Service Binding、客户端登记、环境变量 / Secret 和功能开关。代码中存在接口，不代表任意自部署环境已自动启用。
+- 单独自部署某个平台时，应关闭不需要的联动，并替换为自己的 Cloudflare 资源和 Secret。
