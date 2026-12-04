@@ -28,6 +28,21 @@
 ### 技術スタック
 Vue 3 / Vite / Cloudflare Workers Static Assets / D1 / プライベート R2 / OCR・AI アダプター
 
+
+### AI モデル・OCR・翻訳エンジン
+- **Google Gemini API：** `gemini-3.5-flash-lite`。文書内容の中国語要約・説明・構造化候補の生成に使用します。
+- **Cloudflare Workers AI：** `@cf/qwen/qwen3.8-27b`（文書分析）、`@cf/moondream/moondream3.1-9B-A2B`（画像 OCR）。
+- **端末内 OCR：** PaddleOCR PP-OCRv6 Small（隔離 Worker）。端末内で画像を処理します。
+- **端末内翻訳：** OPUS-MT Japanese→Chinese（約 77.5M parameters）、ONNX Runtime Web で実行。公開モデル重みを取得しますが、文書本文は翻訳のためにサーバーへ送信しません。
+- **外部 OCR：** OCR.space Engine 3。ユーザーが送信先と対象ファイルを確認・同意した場合のみ利用します。
+- OCR 結果・AI の抽出内容は候補であり、原文と照合して人が確認する必要があります。
+
+### 外部サービス・Google 連携
+- **Gmail API：** `gmail.readonly` の読み取り専用権限。メール一覧・本文はユーザー操作に応じて読み込み、自動的な全メール同期ではありません。
+- **Google Drive Picker：** `drive.file`。ユーザーが Picker で明示的に選んだファイルのみを読み込みます。
+- **HomeFlow SSO：** OAuth 2.0 Authorization Code + PKCE（S256）とサーバー側 Service Binding で本人情報を検証します。Google OAuth とは別の認証経路です。
+- Gmail の長期接続を有効にする場合、Refresh Token はサーバー側 D1 に AES-GCM で暗号化して保存します。Google OAuth Client、審査、Secret 等の設定はセルフホスト側で用意してください。
+
 ### ローカル開発
 必要環境: Node.js >=20.19、Python 3
 
@@ -71,6 +86,21 @@ A mobile-first private document management PWA for people living in Japan. It he
 ### Tech stack
 Vue 3, Vite, Cloudflare Workers Static Assets, D1, private R2, and OCR/AI adapters.
 
+
+### AI models, OCR, and translation
+- **Google Gemini API:** `gemini-3.5-flash-lite` for Chinese document summaries, explanations, and structured suggestions.
+- **Cloudflare Workers AI:** `@cf/qwen/qwen3.8-27b` for document analysis and `@cf/moondream/moondream3.1-9B-A2B` for image OCR.
+- **On-device OCR:** PaddleOCR PP-OCRv6 Small in an isolated browser Worker.
+- **On-device translation:** OPUS-MT Japanese-to-Chinese (about 77.5M parameters) using ONNX Runtime Web. Public model weights are downloaded; document text is not uploaded for this local translation path.
+- **External OCR:** OCR.space Engine 3, used only after the user confirms the destination and explicitly consents to sending the selected file.
+- OCR and AI extraction are suggestions, not verified facts. Users must review results against the original document.
+
+### External services and Google integrations
+- **Gmail API:** read-only `gmail.readonly` access. Messages are fetched in response to user actions; this is not automatic full-mailbox synchronization.
+- **Google Drive Picker:** `drive.file` access to files explicitly selected by the user in the Picker.
+- **HomeFlow SSO:** OAuth 2.0 Authorization Code + PKCE (S256) with server-side Service Binding verification. This is separate from Google OAuth.
+- When persistent Gmail access is configured, refresh tokens are encrypted with AES-GCM in server-side D1. Self-hosters must configure their own Google OAuth client, secrets, and any required verification.
+
 ### Local development
 Requirements: Node.js >=20.19 and Python 3.
 
@@ -113,6 +143,21 @@ The current configuration is designed for the author's existing Worker, D1, R2, 
 
 ### 技术栈
 Vue 3、Vite、Cloudflare Workers Static Assets、D1、私有 R2，以及 OCR/AI 适配器。
+
+
+### AI 模型、OCR 与翻译引擎
+- **Google Gemini API：** `gemini-3.5-flash-lite`，用于生成中文文书摘要、解释和结构化候选信息。
+- **Cloudflare Workers AI：** `@cf/qwen/qwen3.8-27b` 用于文书分析；`@cf/moondream/moondream3.1-9B-A2B` 用于图片 OCR。
+- **设备本地 OCR：** PaddleOCR PP-OCRv6 Small，在隔离的浏览器 Worker 中运行。
+- **设备本地翻译：** OPUS-MT 日译中模型（约 7750 万参数），通过 ONNX Runtime Web 在本机运行。只下载公开模型权重；这条本地翻译路径不会把文书正文上传到服务器。
+- **外部 OCR：** OCR.space Engine 3。只有用户确认目标服务并明确同意发送所选文件后才会调用。
+- OCR 和 AI 提取结果都只是候选内容，不代表已经核实，用户需要对照原件确认。
+
+### 外部服务与 Google 联动
+- **Gmail API：** 使用 `gmail.readonly` 只读权限。根据用户操作读取邮件，不会自动同步整个邮箱。
+- **Google Drive Picker：** 使用 `drive.file`，只读取用户在 Picker 中主动选择的文件。
+- **HomeFlow 单点登录：** 使用 OAuth 2.0 Authorization Code + PKCE（S256）和服务端 Service Binding 验证身份，与 Google OAuth 是两套独立认证。
+- 配置 Gmail 长期连接时，Refresh Token 会使用 AES-GCM 加密后保存在服务端 D1。自行部署者需要配置自己的 Google OAuth 客户端、Secret，并完成必要的 Google 审核。
 
 ### 本地开发
 需要 Node.js >=20.19 和 Python 3。
