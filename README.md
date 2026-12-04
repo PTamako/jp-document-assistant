@@ -26,8 +26,13 @@
 - HomeFlow・家計簿・知学との連携機能（対応環境で個別設定した場合）
 
 ### 技術スタック
-Vue 3 / Vite / Cloudflare Workers Static Assets / D1 / プライベート R2 / OCR・AI アダプター
-
+- **フロントエンド：** Vue 3、JavaScript、Vite。PDF.js などの文書表示・解析ライブラリを使用します。
+- **静的ファイル配信：Cloudflare Workers Static Assets。** `dist/` 内のフロントエンド成果物を配信します。
+- **バックエンド：Cloudflare Workers。** `worker/index.js` が API、認証、文書処理、サーバー側連携を実行します。API パスは Worker にルーティングし、通常の静的ファイルは Assets binding から配信します。
+- **データ：** Cloudflare D1（メタデータ・アプリケーション状態）とプライベート R2（文書ファイル）。
+- **AI：** Cloudflare Workers AI binding と Google Gemini API。具体的なモデル名と用途は下記を参照してください。
+- **ブラウザー内処理：** 隔離された Web Worker 上の PaddleOCR、ONNX Runtime Web によるローカル翻訳。ブラウザー内 Web Worker は Cloudflare Workers とは別の実行環境です。
+- **アプリ間通信：** HomeFlow、家計簿、知学への Cloudflare Service Bindings。
 
 ### AI モデル・OCR・翻訳エンジン
 - **Google Gemini API：** `gemini-3.5-flash-lite`。文書内容の中国語要約・説明・構造化候補の生成に使用します。
@@ -84,8 +89,13 @@ A mobile-first private document management PWA for people living in Japan. It he
 - Optional integrations with HomeFlow, Kakeibo, and the study platform when separately configured
 
 ### Tech stack
-Vue 3, Vite, Cloudflare Workers Static Assets, D1, private R2, and OCR/AI adapters.
-
+- **Frontend:** Vue 3, JavaScript, and Vite, with document libraries such as PDF.js.
+- **Static file delivery — Cloudflare Workers Static Assets:** serves the built frontend files from `dist/`.
+- **Backend — Cloudflare Workers:** `worker/index.js` handles APIs, authentication, document processing, and server-side integrations. API paths are routed to the Worker; ordinary static files are served through the Assets binding.
+- **Data:** Cloudflare D1 for metadata/application state and private R2 for document files.
+- **AI:** Cloudflare Workers AI binding and the Google Gemini API. See the model section below for exact model identifiers and roles.
+- **In-browser processing:** PaddleOCR in an isolated Web Worker and local translation with ONNX Runtime Web. A browser Web Worker is a different runtime from Cloudflare Workers.
+- **App-to-app communication:** Cloudflare Service Bindings to HomeFlow, Kakeibo, and Zhixue.
 
 ### AI models, OCR, and translation
 - **Google Gemini API:** `gemini-3.5-flash-lite` for Chinese document summaries, explanations, and structured suggestions.
@@ -142,8 +152,13 @@ The current configuration is designed for the author's existing Worker, D1, R2, 
 - 在独立配置的情况下，与 HomeFlow、家计簿和知学平台联动
 
 ### 技术栈
-Vue 3、Vite、Cloudflare Workers Static Assets、D1、私有 R2，以及 OCR/AI 适配器。
-
+- **前端：** Vue 3、JavaScript、Vite，并使用 PDF.js 等文档处理库。
+- **静态文件托管：Cloudflare Workers Static Assets。** 提供 `dist/` 中构建好的前端文件。
+- **后端：Cloudflare Workers。** `worker/index.js` 负责 API、身份认证、文书处理和服务端联动。API 路径交给 Worker 执行，普通静态文件通过 Assets binding 提供。
+- **数据存储：** Cloudflare D1（元数据和应用状态）以及私有 R2（文书文件）。
+- **AI：** Cloudflare Workers AI binding 和 Google Gemini API；具体模型名称与用途见下方模型章节。
+- **浏览器本地处理：** 在隔离的 Web Worker 中运行 PaddleOCR，并通过 ONNX Runtime Web 执行本地翻译。浏览器 Web Worker 与 Cloudflare Workers 是两种不同的运行环境。
+- **平台间通信：** 通过 Cloudflare Service Bindings 连接 HomeFlow、家计簿和知学。
 
 ### AI 模型、OCR 与翻译引擎
 - **Google Gemini API：** `gemini-3.5-flash-lite`，用于生成中文文书摘要、解释和结构化候选信息。
