@@ -50,7 +50,7 @@ npm run dev
 - テストには架空データまたは適切に匿名化したデータを使用してください。
 
 ### ライセンス
-再利用条件はまだ確定していません。LICENSE ファイルが追加されるまでは、MIT 等のオープンソースライセンスが付与されていると解釈しないでください。
+本ソフトウェアは MIT License の下で公開されています。詳細はリポジトリの LICENSE を参照してください。第三者の素材・データには別途ライセンスが適用される場合があります。
 
 ---
 
@@ -93,7 +93,7 @@ The current configuration is designed for the author's existing Worker, D1, R2, 
 - Use synthetic or properly anonymized data for tests.
 
 ### License
-Reuse terms have not yet been selected. Do not assume an MIT or other open-source license applies until a LICENSE file is added.
+本ソフトウェアは MIT License の下で公開されています。詳細はリポジトリの LICENSE を参照してください。第三者の素材・データには別途ライセンスが適用される場合があります。
 
 ---
 
@@ -136,9 +136,5 @@ npm run dev
 - 测试使用虚构数据或充分匿名化的数据。
 
 ### 许可证
-
-本ソフトウェアは MIT License の下で公開されています。詳細はリポジトリの LICENSE を参照してください。第三者の素材・データには別途ライセンスが適用される場合があります。
-
-This software is released under the MIT License. See LICENSE for details. Third-party assets and datasets may be subject to separate terms.
 
 本项目采用 MIT License，详情请查看仓库中的 LICENSE 文件。第三方素材和数据可能适用独立的授权条件。
