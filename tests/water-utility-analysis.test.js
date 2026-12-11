@@ -38,7 +38,8 @@ test('Tokyo water bureau PDF radical glyphs classify as utility and extract sche
  assert.match(parsed.explanation_zh,/4,241 日元/);
  assert.match(parsed.explanation_zh,/110 日元/);
  assert.match(parsed.explanation_zh,/4,131 日元/);
- assert.match(parsed.explanation_zh,/年份未确定/);
+ assert.match(parsed.explanation_zh,/2026-11 ～ 2026-12/);
+ assert.match(parsed.explanation_zh,/2026-10-10 ～ 2026-12-09/);
  assert.match(parsed.explanation_zh,/尚未证明已经扣款/);
 });
 
