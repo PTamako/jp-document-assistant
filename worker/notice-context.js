@@ -49,7 +49,11 @@ export function explainNotice({text,category,fields}){
      if(discount)lines.push('账户转账折扣：'+showYen(discount)+'。');
      if(debit)lines.push('预计实际扣款金额：'+showYen(debit)+'；尚未证明已经扣款。');
      const usage=field(fields,'usage_m3');if(usage)lines.push('本期用水量：'+usage.normalized_value+' m³。');
-     const debitDate=field(fields,'scheduled_debit_date');if(debitDate)lines.push('预计账户扣款日：'+debitDate.normalized_value+'。');
+     const monthStart=field(fields,'billing_month'),monthEnd=field(fields,'billing_month_end');
+     if(monthStart)lines.push('原文使用月分：'+monthStart.normalized_value+(monthEnd?' ～ '+monthEnd.normalized_value:'')+'。');
+     const periodStart=field(fields,'meter_period_start'),periodEnd=field(fields,'meter_period_end');
+     if(periodStart&&periodEnd)lines.push('原文使用期间：'+periodStart.normalized_value+' ～ '+periodEnd.normalized_value+'。');
+     const debitDate=field(fields,'scheduled_debit_date');if(debitDate)lines.push('预计账户扣款日：'+debitDate.normalized_value+'（根据文书日期补全年份，仍需核对）。');
      const partial=field(fields,'scheduled_debit_date_partial');if(partial)lines.push('原文扣款预计日只有月日：'+partial.normalized_value+'，年份未确定，不能自动生成正式日期提醒。');
      lines.push('建议：核对预计扣款金额与家計簿中已登记的水道费，确认后可同步到变动固定费账单草稿；账单通知本身不代表已经扣款。');
    }else if(gas){
