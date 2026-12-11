@@ -34,7 +34,7 @@ test('Tokyo water bureau PDF radical glyphs classify as utility and extract sche
  assert.match(parsed.explanation_zh,/110 日元/);
  assert.match(parsed.explanation_zh,/4,131 日元/);
  assert.match(parsed.explanation_zh,/年份未确定/);
- assert.doesNotMatch(parsed.explanation_zh,/已经扣款/);
+ assert.match(parsed.explanation_zh,/尚未证明已经扣款/);
 });
 
 test('water bill amount can be reviewed into a variable-bill draft without marking it paid',()=>{
