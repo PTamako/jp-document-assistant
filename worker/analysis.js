@@ -255,10 +255,11 @@ function extractWaterFields(raw){
   if(discount){const v=money(discount[1]);if(v)add('account_discount_jpy','money',v,discount[0]);}
   const usage=/(?:差引使用量|使用量|使用水量)\s*[:：]?\s*([0-9０-９]+(?:\.[0-9０-９]{1,3})?)\s*(?:㎥|m³|m3)/i.exec(text);
   if(usage)add('usage_m3','text',normDigits(usage[1]),usage[0]);
-  const usageMonth=/(?:使用月分)\s*[:：]?\s*(?:令和|平成)?\s*([0-9０-９]{1,4})年\s*([0-9０-９]{1,2})月\s*(?:〜|～|~|から)\s*(?:令和|平成)?\s*([0-9０-９]{1,4})年\s*([0-9０-９]{1,2})月分?/.exec(text);
+  const usageMonth=/(?:使用月分)\s*[:：]?\s*(令和|平成)?\s*([0-9０-９]{1,4})年\s*([0-9０-９]{1,2})月\s*(?:〜|～|~|から)\s*(令和|平成)?\s*([0-9０-９]{1,4})年\s*([0-9０-９]{1,2})月分?/.exec(text);
   if(usageMonth){
-    const y1=yearFromEra('',normDigits(usageMonth[1])),m1=Number(normDigits(usageMonth[2]));
-    const y2=yearFromEra('',normDigits(usageMonth[3])),m2=Number(normDigits(usageMonth[4]));
+    const era1=usageMonth[1]||(docYear&&Number(normDigits(usageMonth[2]))===docYear-2018?'令和':''),era2=usageMonth[4]||(docYear&&Number(normDigits(usageMonth[5]))===docYear-2018?'令和':'');
+    const y1=yearFromEra(era1,normDigits(usageMonth[2])),m1=Number(normDigits(usageMonth[3]));
+    const y2=yearFromEra(era2,normDigits(usageMonth[5])),m2=Number(normDigits(usageMonth[6]));
     const quote=usageMonth[0];
     if(m1>=1&&m1<=12&&m2>=1&&m2<=12){
       add('billing_month','text',y1+'-'+String(m1).padStart(2,'0'),quote);
