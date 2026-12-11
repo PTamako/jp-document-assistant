@@ -1552,8 +1552,10 @@ async function prepareCandidate(item){
  candidateApprovalChecked.value=false;
  candidateDraft.id=item.id;candidateDraft.kind=item.candidate_kind;candidateDraft.confirm=d.confirmation_phrase;
  candidateDraft.entry_type=d.entry_type||item.payload?.kind||'';candidateDraft.transfer_date='';candidateDraft.transfer_target='';
+ const sourceField=key=>current.value?.fields?.find(f=>f.field_key===key&&f.review_state!=='rejected')?.normalized_value||'';
  const verifiedDate=d.confirmed_fields?.transaction_at||d.confirmed_fields?.transaction_date||d.confirmed_fields?.[item.payload?.date_field_key||'due_date'];
- candidateDraft.date=String(verifiedDate||item.payload?.transaction_date||'').slice(0,10);
+ const utilityDebitDate=current.value?.category==='utility'?sourceField('scheduled_debit_date'):'';
+ candidateDraft.date=String(verifiedDate||utilityDebitDate||item.payload?.transaction_date||'').slice(0,10);
  if(item.payload?.transfer_kind==='prepaid')candidateDraft.transfer_date=candidateDraft.date;
  ledgerOptions.value=d.ledger_options||{categories:[],paymentSources:[],variablePlans:[]};
   candidateDraft.variable_bill_plan_id='';candidateDraft.variable_bill_period='';
@@ -1665,9 +1667,12 @@ function chooseVariableBillPlan(){
  const fields=Array.isArray(current.value?.fields)?current.value.fields:[];
  const sourceValue=key=>fields.find(f=>f.field_key===key&&f.review_state!=='rejected')?.normalized_value||'';
  const advance=sourceValue('card_advance_date');
+ const debit=sourceValue('scheduled_debit_date');
  const start=sourceValue('meter_period_start');
  const billingMonth=sourceValue('billing_month');
- if(current.value?.category==='utility'&&/^20\d\d-\d\d-\d\d$/.test(advance))
+ if(current.value?.category==='utility'&&/^20\d\d-\d\d-\d\d$/.test(debit))
+  candidateDraft.date=debit;
+ else if(current.value?.category==='utility'&&/^20\d\d-\d\d-\d\d$/.test(advance))
   candidateDraft.date=advance;
  candidateDraft.variable_bill_period=/^20\d\d-(0[1-9]|1[0-2])$/.test(billingMonth)?billingMonth:/^20\d\d-\d\d-\d\d$/.test(start)
   ?start.slice(0,7):current.value?.category==='utility'?'':candidateDraft.date.slice(0,7);
@@ -2423,7 +2428,7 @@ onBeforeUnmount(()=>{if(aiStatusInterval!==null)clearInterval(aiStatusInterval);
       <template v-else-if="sheet==='candidate'"><h2>确认跨 App 联动</h2>
         <p v-if="candidateDraft.kind==='finance'&&candidateMerchant" class="candidate-merchant">{{candidatePrepaidTopup?'Suicaチャージ · 资产转移':'交易商户：'+candidateMerchant}}</p>
         <div class="candidate-form-body">
-        <div v-if="candidateDraft.kind==='finance'" class="form-label"><label for="candidate-finance-date">{{candidateDraft.variable_bill_plan_id?'记账日（建议采用卡垫付日，可修改）':candidateDraft.entry_type==='transfer'||current?.category==='card_spend'?'交易日期':'实际付款 / 到账日期'}}</label><div class="date-control"><input id="candidate-finance-date" v-model="candidateDraft.date" type="date" /><button v-if="candidateDraft.date" type="button" class="date-clear" aria-label="清空交易日期" @click="candidateDraft.date=''"><UiIcon name="x" :size="17"/></button></div></div>
+        <div v-if="candidateDraft.kind==='finance'" class="form-label"><label for="candidate-finance-date">{{candidateDraft.variable_bill_plan_id?(current?.category==='utility'&&current?.fields?.some(f=>f.field_key==='scheduled_debit_date'&&f.review_state!=='rejected')?'记账日（建议采用预计扣款日，可修改）':'记账日（建议采用卡垫付日，可修改）'):candidateDraft.entry_type==='transfer'||current?.category==='card_spend'?'交易日期':'实际付款 / 到账日期'}}</label><div class="date-control"><input id="candidate-finance-date" v-model="candidateDraft.date" type="date" /><button v-if="candidateDraft.date" type="button" class="date-clear" aria-label="清空交易日期" @click="candidateDraft.date=''"><UiIcon name="x" :size="17"/></button></div></div>
         <div v-if="candidateDraft.kind==='finance'&&candidateDraft.entry_type==='transfer'" class="form-label"><label for="candidate-transfer-date">{{candidatePrepaidTopup?'Suica 实际到账日':'SBI 资金生效日'}}</label><div class="date-control"><input id="candidate-transfer-date" v-model="candidateDraft.transfer_date" type="date" /><button v-if="candidateDraft.transfer_date" type="button" class="date-clear" :aria-label="candidatePrepaidTopup?'清空 Suica 实际到账日':'清空 SBI 资金生效日'" @click="candidateDraft.transfer_date=''"><UiIcon name="x" :size="17"/></button></div></div>
         <p v-if="candidateDraft.kind==='finance'&&candidateDraft.entry_type==='transfer'&&!candidatePrepaidTopup" class="muted">SBI証券 · {{inferSbiInvestmentKind(candidateMerchant)==='monthly'?'定期積立':'追加買付'}} · 不计入日常消费</p>
         <div v-if="candidatePrepaidTopup&&!candidateApprovalRequired" class="choice-form-field">
@@ -2451,7 +2456,8 @@ onBeforeUnmount(()=>{if(aiStatusInterval!==null)clearInterval(aiStatusInterval);
             <button v-if="candidateDraft.variable_bill_period" class="date-clear" type="button" aria-label="清空账单月份" @click="candidateDraft.variable_bill_period=''"><UiIcon name="x" :size="17"/></button>
           </div>
         </div>
-        <p v-if="candidateDraft.variable_bill_plan_id&&current?.category==='utility'&&current?.fields?.some(f=>f.field_key==='card_advance_date'&&f.review_state!=='rejected')" class="fine-print">已自动建议采用「カード立替日」作为记账日，可手动修改；它不是账单发行日，未来日期尚未到达时不能确认已付款。</p>
+        <p v-if="candidateDraft.variable_bill_plan_id&&current?.category==='utility'&&current?.fields?.some(f=>f.field_key==='scheduled_debit_date'&&f.review_state!=='rejected')" class="fine-print">已自动建议采用原文「口座振替予定日」作为记账日期，可手动修改；这是预计扣款日，不代表已经扣款。</p>
+        <p v-else-if="candidateDraft.variable_bill_plan_id&&current?.category==='utility'&&current?.fields?.some(f=>f.field_key==='card_advance_date'&&f.review_state!=='rejected')" class="fine-print">已自动建议采用「カード立替日」作为记账日，可手动修改；它不是账单发行日，未来日期尚未到达时不能确认已付款。</p>
         <p v-if="candidateDraft.variable_bill_plan_id" class="fine-print">把识别金额、利用期间和建议记账日填到家計簿的「变动定期费用」草稿。不代表已经扣款；日期到达且核对后才能确认记账。</p>
         <p v-if="candidatePersonalTransfer" class="fine-print">此处只同步本人 SBI 资产转移记录，不新增账户、不改变卡片或现金余额、不创建基金份额，也不需要家庭审批。</p>
         <p v-if="candidateDraft.kind==='finance'&&ledgerOptionsError" class="fine-print" role="status">{{ledgerOptionsError}}</p>
