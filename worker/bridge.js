@@ -105,13 +105,16 @@ async function checkedFields(env,docId){
   const approved=new Map(rs.filter(x=>['confirmed','corrected'].includes(x.review_state)).map(x=>[x.field_key,x.normalized_value]));
   // Optional, explicitly quoted utility dates are suggestions, never proof of payment.
   // An audited/corrected value always wins over a machine-extracted suggestion.
-  const suggested=new Set(['meter_period_start','meter_period_end','card_advance_date']);
+  const suggested=new Set(['meter_period_start','meter_period_end','card_advance_date','scheduled_debit_date','billing_month']);
   for(const f of rs){
     const date=String(f.normalized_value||'');
     const quote=String(f.source_quote||'');
     if(f.review_state!=='unreviewed'||!suggested.has(f.field_key)||approved.has(f.field_key)||
       !/^20\d\d-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(date))continue;
-    if(quote.includes(date)||quote.includes(date.replaceAll('-','/'))||
+    const sourceBacked=f.field_key==='scheduled_debit_date'?/(?:口座振替予定日|振替予定日)/.test(quote):
+      f.field_key==='billing_month'?/使用月分/.test(quote):
+      ['meter_period_start','meter_period_end'].includes(f.field_key)?/(?:使用期間|ご使用期間|検針期間)/.test(quote):false;
+    if(sourceBacked||quote.includes(date)||quote.includes(date.replaceAll('-','/'))||
       quote.includes(date.replaceAll('-','.')))approved.set(f.field_key,date);
   }
   return approved;
