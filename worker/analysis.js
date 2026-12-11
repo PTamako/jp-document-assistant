@@ -230,7 +230,7 @@ function extractWaterFields(raw){
     const n=Number(String(raw).replace(/[,，]/g,''));
     return Number.isSafeInteger(n)&&n>0?String(n):null;
   };
-  const labelled=(labels)=>new RegExp('(?:'+labels+')\s*[:：]?\s*(?:\\r?\\n\s*)?(?:[¥￥]\s*)?([0-9０-９][0-9０-９,，]*)\s*円?');
+  const labelled=(labels)=>new RegExp('(?:'+labels+')\\s*[:：]?\\s*(?:\\r?\\n\\s*)?(?:[¥￥]\\s*)?([0-9０-９][0-9０-９,，]*)\\s*円?');
   const debit=labelled('口座振替予定額|口座振替金額|振替予定額').exec(text);
   const total=labelled('合計今回料金|今回料金合計|今回請求額合計|合計請求金額|請求金額合計').exec(text);
   const discount=labelled('口座割引予定額|口座振替割引額|口座割引額').exec(text);
