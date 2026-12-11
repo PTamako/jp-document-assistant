@@ -44,7 +44,7 @@ export function classifyText(raw) {
   if (isCardPurchaseNotice(text)) return 'card_spend';
   // A utility bill mentioning a credit card, payment date, or ご請求額 is
   // still a utility invoice, not an independent bank/card transaction.
-  if (/(電気料金|ガス料金|水道料金|電力使用量|検針期間|東京ガス|ガス内訳)/.test(text)) return 'utility';
+  if (/(電気料金|ガス料金|水道料金|水道局|水道事業会計|電力使用量|検針期間|東京ガス|ガス内訳)/.test(text)) return 'utility';
   // A shopping order mentioning its credit-card payment method is not a bank statement.
   if (isCommerceOrder(text)) return 'shopping';
   if (/(?:口座引[き]?落[とし]?|口座振替|引落(?:し)?(?:予定日|金額|額))/.test(text)) return 'bank';
