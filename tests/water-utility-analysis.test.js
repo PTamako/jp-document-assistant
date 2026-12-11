@@ -25,7 +25,11 @@ test('Tokyo water bureau PDF radical glyphs classify as utility and extract sche
  assert.equal(value(parsed,'bill_amount_jpy'),'4241');
  assert.equal(value(parsed,'account_discount_jpy'),'110');
  assert.equal(value(parsed,'usage_m3'),'18');
- assert.equal(value(parsed,'scheduled_debit_date_partial'),'12/24');
+ assert.equal(value(parsed,'scheduled_debit_date'),'2026-12-24');
+ assert.equal(value(parsed,'billing_month'),'2026-11');
+ assert.equal(value(parsed,'billing_month_end'),'2026-12');
+ assert.equal(value(parsed,'meter_period_start'),'2026-10-10');
+ assert.equal(value(parsed,'meter_period_end'),'2026-12-09');
  assert.equal(value(parsed,'due_date'),undefined);
  assert.equal(parsed.fields.filter(x=>x.field_key==='amount_jpy').length,1);
  assert.ok(parsed.fields.every(x=>x.review_state==='unreviewed'));
@@ -40,15 +44,18 @@ test('Tokyo water bureau PDF radical glyphs classify as utility and extract sche
 test('water bill amount can be reviewed into a variable-bill draft without marking it paid',()=>{
  const parsed=parseJapaneseText(raw);
  const item={payload_json:JSON.stringify({kind:'expense',amount_jpy:Number(value(parsed,'amount_jpy')),merchant:'水道料金'})};
- const approved=new Map([['amount_jpy',value(parsed,'amount_jpy')]]);
+ const approved=new Map([['amount_jpy',value(parsed,'amount_jpy')],['meter_period_start',value(parsed,'meter_period_start')],['meter_period_end',value(parsed,'meter_period_end')]]);
  const planId='11111111-1111-4111-8111-111111111111';
  const payload=validatedPayload('kakebo',item,approved,{
-  date:'2026-12-11',variable_bill_plan_id:planId,
+  date:'2026-12-24',variable_bill_plan_id:planId,
   variable_bill_period:'2026-11',payment_confirmed:false
  });
  assert.equal(payload.operation,'variable_bill_draft');
  assert.equal(payload.amount,4131);
  assert.equal(payload.merchant,'水道料金');
  assert.equal(payload.billDate,null);
+ assert.equal(payload.expenseDate,'2026-12-24');
+ assert.equal(payload.serviceStart,'2026-10-10');
+ assert.equal(payload.serviceEnd,'2026-12-09');
  assert.equal(payload.planId,planId);
 });
