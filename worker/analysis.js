@@ -33,7 +33,7 @@ export function isConfirmedMedicalAppointment(raw) {
   return true;
 }
 
-const normalizeJapaneseDocumentText = value => String(value || '').normalize('NFKC')
+const normalizeJapaneseDocumentText = value => String(value || '')
   // PDF text extraction can expose Japanese radicals instead of their full ideographs.
   .replace(/[⽔⽉⽇⽤⾦⾏⼝]/g, c => ({'⽔':'水','⽉':'月','⽇':'日','⽤':'用','⾦':'金','⾏':'行','⼝':'口'}[c] || c));
 
