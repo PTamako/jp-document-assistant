@@ -4,6 +4,7 @@ import {classifyText,parseJapaneseText} from '../worker/analysis.js';
 import {validatedPayload} from '../worker/bridge.js';
 
 const raw=[
+ '2026年12月11日',
  '東京都⽔道局⽔道事業会計',
  'ご使⽤⽔量等のお知らせ',
  '使⽤⽉分 8年11⽉ ～ 8年12⽉分',
