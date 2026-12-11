@@ -236,11 +236,12 @@ function extractWaterFields(raw){
   const yearFromEra=(era,year)=>era==='令和'?2018+Number(year):era==='平成'?1988+Number(year):Number(year);
   const yearMonth=/(?:令和|平成)?\s*([0-9０-９]{1,4})年\s*([0-9０-９]{1,2})月/.exec(text);
   const monthToken='([0-9０-９]{1,2})月\\s*([0-9０-９]{1,2})日';
-  const parseMonthDay=(month,day,baseYear,quote,key)=>{
+  const parseMonthDay=(month,day,baseYear,quote,key,edge)=>{
     const m=Number(normDigits(month)),d=Number(normDigits(day));
     if(!baseYear||m<1||m>12)return null;
     let y=baseYear;
-    if(docMonth&&m<docMonth)y++;
+    if(edge==='start'&&docMonth&&m>docMonth)y--;
+    if(edge==='end'&&docMonth&&m<docMonth)y++;
     const parsed=validDate(y,m,d);
     if(parsed)add(key,'date',parsed.date,quote);
     return parsed?.date||null;
@@ -269,8 +270,8 @@ function extractWaterFields(raw){
   const servicePeriod=/(?:使用期間|ご使用期間|検針期間)\s*[:：]?\s*(?:\r?\n\s*)?([0-9０-９]{1,2})月\s*([0-9０-９]{1,2})日\s*(?:〜|～|~|–|—|から)\s*([0-9０-９]{1,2})月\s*([0-9０-９]{1,2})日/.exec(text);
   if(servicePeriod&&docYear){
     const quote=servicePeriod[0];
-    parseMonthDay(servicePeriod[1],servicePeriod[2],docYear,quote,'meter_period_start');
-    parseMonthDay(servicePeriod[3],servicePeriod[4],docYear,quote,'meter_period_end');
+    parseMonthDay(servicePeriod[1],servicePeriod[2],docYear,quote,'meter_period_start','start');
+    parseMonthDay(servicePeriod[3],servicePeriod[4],docYear,quote,'meter_period_end','end');
   }
   const method=/(口座振替|払込書|クレジットカード)/.exec(text);
   if(method)add('payment_method','text',method[1],method[0]);
