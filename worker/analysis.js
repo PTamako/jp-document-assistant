@@ -230,7 +230,7 @@ function extractWaterFields(raw){
     const n=Number(String(raw).replace(/[,，]/g,''));
     return Number.isSafeInteger(n)&&n>0?String(n):null;
   };
-  const labelled=(labels)=>new RegExp('(?:'+labels+')\\s*[:：]?\\s*(?:\\r?\\n\\s*)?(?:[¥￥]\\s*)?([0-9０-９][0-9０-９,，]*)\\s*円?');
+  const labelled=(labels)=>new RegExp('(?:'+labels+')\s*[:：]?\s*(?:\\r?\\n\s*)?(?:[¥￥]\s*)?([0-9０-９][0-9０-９,，]*)\s*円?');
   const debit=labelled('口座振替予定額|口座振替金額|振替予定額').exec(text);
   const total=labelled('合計今回料金|今回料金合計|今回請求額合計|合計請求金額|請求金額合計').exec(text);
   const discount=labelled('口座割引予定額|口座振替割引額|口座割引額').exec(text);
@@ -241,11 +241,11 @@ function extractWaterFields(raw){
   else if(totalValue)add('amount_jpy','money',totalValue,total[0]);
   if(totalValue)add('bill_amount_jpy','money',totalValue,total[0]);
   if(discount){const v=money(discount[1]);if(v)add('account_discount_jpy','money',v,discount[0]);}
-  const usage=/(?:差引使用量|使用量|使用水量)\\s*[:：]?\\s*([0-9０-９]+(?:\\.[0-9０-９]{1,3})?)\\s*(?:㎥|m³|m3)/i.exec(text);
+  const usage=/(?:差引使用量|使用量|使用水量)\s*[:：]?\s*([0-9０-９]+(?:\.[0-9０-９]{1,3})?)\s*(?:㎥|m³|m3)/i.exec(text);
   if(usage)add('usage_m3','text',normDigits(usage[1]),usage[0]);
   const method=/(口座振替|払込書|クレジットカード)/.exec(text);
   if(method)add('payment_method','text',method[1],method[0]);
-  const debitDate=/(口座振替予定日|振替予定日)\\s*[:：]?\\s*((?:令和|平成)?\\s*[0-9０-９元]{1,4}年\\s*)?([0-9０-９]{1,2})月\\s*([0-9０-９]{1,2})日/.exec(text);
+  const debitDate=/(口座振替予定日|振替予定日)\s*[:：]?\s*((?:令和|平成)?\s*[0-9０-９元]{1,4}年\s*)?([0-9０-９]{1,2})月\s*([0-9０-９]{1,2})日/.exec(text);
   if(debitDate){
     const year=debitDate[2]?Number(normDigits(debitDate[2].replace(/[^0-9０-９]/g,''))):null;
     const month=Number(normDigits(debitDate[3])),day=Number(normDigits(debitDate[4]));
