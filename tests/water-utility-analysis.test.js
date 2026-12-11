@@ -19,7 +19,7 @@ const value=(parsed,key)=>parsed.fields.find(x=>x.field_key===key)?.normalized_v
 
 test('Tokyo water bureau PDF radical glyphs classify as utility and extract scheduled debit separately',()=>{
  assert.equal(classifyText(raw),'utility');
- const parsed=parseJapaneseText(raw); console.log('WATER_FIELDS_DEBUG', parsed.category, parsed.fields);
+ const parsed=parseJapaneseText(raw);
  assert.equal(parsed.category,'utility');
  assert.equal(value(parsed,'amount_jpy'),'4131');
  assert.equal(value(parsed,'bill_amount_jpy'),'4241');
