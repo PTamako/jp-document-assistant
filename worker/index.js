@@ -217,9 +217,10 @@ async function ownedDocument(db,id,p,lifecycle=null){
 function listShape(d,p){return {id:d.id,category:d.category,title:d.title,visibility:d.visibility,can_manage:!!p&&d.owner_id===p.user_id,analysis_status:d.analysis_status,review_status:d.review_status,lifecycle:d.lifecycle,created_at:d.created_at,updated_at:d.updated_at,version:d.version,favorite:!!d.favorite,archived_at:d.archived_at||null,tags:JSON.parse(d.tags_json||'[]')};}
 // A bill type is not proof of which company charged the household.
 // Use a neutral utility label until the person selects the actual Kakeibo plan.
-function utilityLedgerLabel(text){
+function utilityLedgerLabel(raw){
+  const text=String(raw||'').normalize('NFKC').replace(/⽔/g,'水');
+  if(/(?:水道料金|水道局|水道事業会計)/.test(text))return '水道料金';
   if(/(?:ガス料金|都市ガス|東京ガス|ガス内訳)/.test(text))return 'ガス料金';
-  if(/(?:水道料金|水道局)/.test(text))return '水道料金';
   return '電気料金';
 }
 async function analyzeStored(env,doc,force=false,sourceUpdate=null){

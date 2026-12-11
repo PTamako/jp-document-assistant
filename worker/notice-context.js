@@ -37,9 +37,22 @@ export function explainNotice({text,category,fields}){
    if(/Olive|Ｏｌｉｖｅ/i.test(text))lines.push('卡片线索：原文出现 Olive／クレジット；记账时仍须本人选择正确的信用卡账户。');
    lines.push('建议：可以作为家計簿支出候选，确认金额、交易日、支付卡片和是否已经记录后再入账，避免重复记账；通知不一定代表最终入账，退款、取消和金额更正可能发生。');
  }else if(category==='utility'){
-   const gas=/(?:東京ガス|ガス料金|ガス内訳)/.test(text);
-   const electric=!gas&&/(?:電気|電力|検針|kWh)/i.test(text);
-   if(gas){
+   const water=/(?:水道局|水道料金|水道事業会計)/.test(text);
+   const gas=!water&&/(?:東京ガス|ガス料金|ガス内訳)/.test(text);
+   const electric=!water&&!gas&&/(?:電気|電力|検針|kWh)/i.test(text);
+   if(water){
+     summary='上下水道账单／用量通知';
+     lines.push('这是什么：东京都水道局上下水道账单。请区分本次账单合计、账户转账折扣和预计实际扣款金额。');
+     const bill=field(fields,'bill_amount_jpy'),discount=field(fields,'account_discount_jpy'),debit=field(fields,'amount_jpy');
+     const showYen=x=>Number(x.normalized_value).toLocaleString('ja-JP')+' 日元';
+     if(bill)lines.push('本次水道账单合计：'+showYen(bill)+'。');
+     if(discount)lines.push('账户转账折扣：'+showYen(discount)+'。');
+     if(debit)lines.push('预计实际扣款金额：'+showYen(debit)+'；尚未证明已经扣款。');
+     const usage=field(fields,'usage_m3');if(usage)lines.push('本期用水量：'+usage.normalized_value+' m³。');
+     const debitDate=field(fields,'scheduled_debit_date');if(debitDate)lines.push('预计账户扣款日：'+debitDate.normalized_value+'。');
+     const partial=field(fields,'scheduled_debit_date_partial');if(partial)lines.push('原文扣款预计日只有月日：'+partial.normalized_value+'，年份未确定，不能自动生成正式日期提醒。');
+     lines.push('建议：核对预计扣款金额与家計簿中已登记的水道费，确认后可同步到变动固定费账单草稿；账单通知本身不代表已经扣款。');
+   }else if(gas){
      summary='燃气账单／用量通知';
      lines.push('这是燃气费用通知；账单金额并不证明已付款。');
      const labels={billing_month:'账单月份',meter_period_start:'使用期间开始',meter_period_end:'使用期间结束',meter_read_date:'本次检针日',next_meter_date:'下次检针预计日',bill_issue_date:'发行日',payment_method:'支付方式',payment_status:'支付状态'};

@@ -33,13 +33,18 @@ export function isConfirmedMedicalAppointment(raw) {
   return true;
 }
 
-export function classifyText(text) {
+const normalizeJapaneseDocumentText = value => String(value || '')
+  // PDF text extraction can expose Japanese radicals instead of their full ideographs.
+  .replace(/[⽔⽉⽇⽤⾦⾏⼝]/g, c => ({'⽔':'水','⽉':'月','⽇':'日','⽤':'用','⾦':'金','⾏':'行','⼝':'口'}[c] || c));
+
+export function classifyText(raw) {
+  const text = normalizeJapaneseDocumentText(raw);
   if (storedValueTopup(text)) return 'topup';
   if (isSalaryDepositNotice(text)) return 'salary';
   if (isCardPurchaseNotice(text)) return 'card_spend';
   // A utility bill mentioning a credit card, payment date, or ご請求額 is
   // still a utility invoice, not an independent bank/card transaction.
-  if (/(電気料金|ガス料金|水道料金|電力使用量|検針期間|東京ガス|ガス内訳)/.test(text)) return 'utility';
+  if (/(電気料金|ガス料金|水道料金|水道局|水道事業会計|電力使用量|検針期間|東京ガス|ガス内訳)/.test(text)) return 'utility';
   // A shopping order mentioning its credit-card payment method is not a bank statement.
   if (isCommerceOrder(text)) return 'shopping';
   if (/(?:口座引[き]?落[とし]?|口座振替|引落(?:し)?(?:予定日|金額|額))/.test(text)) return 'bank';
@@ -210,6 +215,46 @@ function extractElectricityFields(text) {
 }
 
 
+// Tokyo metropolitan water/sewer invoices: distinguish billed total, account-transfer discount,
+// and the actual scheduled debit. The scheduled debit is the amount to propose for the variable bill.
+function extractWaterFields(raw){
+  const text=normalizeJapaneseDocumentText(raw).replace(/\r\n?/g,'\n');
+  const fields=[];
+  const add=(key,type,value,quote)=>{
+    if(value==null||value===''||fields.some(f=>f.field_key===key))return;
+    fields.push({field_key:key,value_type:type,normalized_value:String(value),
+      ...(type==='money'?{original_currency:'JPY'}:{}),
+      source_quote:String(quote||'').trim().slice(0,190),review_state:'unreviewed'});
+  };
+  const money=raw=>{
+    const n=Number(String(raw).replace(/[,，]/g,''));
+    return Number.isSafeInteger(n)&&n>0?String(n):null;
+  };
+  const labelled=(labels)=>new RegExp('(?:'+labels+')\\s*[:：]?\\s*(?:\\r?\\n\\s*)?(?:[¥￥]\\s*)?([0-9０-９][0-9０-９,，]*)\\s*円?');
+  const debit=labelled('口座振替予定額|口座振替金額|振替予定額').exec(text);
+  const total=labelled('合計今回料金|今回料金合計|今回請求額合計|合計請求金額|請求金額合計').exec(text);
+  const discount=labelled('口座割引予定額|口座振替割引額|口座割引額').exec(text);
+  // Prefer the explicitly stated scheduled debit; fall back to the bill total only when absent.
+  const debitValue=debit&&money(debit[1]);
+  const totalValue=total&&money(total[1]);
+  if(debitValue)add('amount_jpy','money',debitValue,debit[0]);
+  else if(totalValue)add('amount_jpy','money',totalValue,total[0]);
+  if(totalValue)add('bill_amount_jpy','money',totalValue,total[0]);
+  if(discount){const v=money(discount[1]);if(v)add('account_discount_jpy','money',v,discount[0]);}
+  const usage=/(?:差引使用量|使用量|使用水量)\s*[:：]?\s*([0-9０-９]+(?:\.[0-9０-９]{1,3})?)\s*(?:㎥|m³|m3)/i.exec(text);
+  if(usage)add('usage_m3','text',normDigits(usage[1]),usage[0]);
+  const method=/(口座振替|払込書|クレジットカード)/.exec(text);
+  if(method)add('payment_method','text',method[1],method[0]);
+  const debitDate=/(口座振替予定日|振替予定日)\s*[:：]?\s*((?:令和|平成)?\s*[0-9０-９元]{1,4}年\s*)?([0-9０-９]{1,2})月\s*([0-9０-９]{1,2})日/.exec(text);
+  if(debitDate){
+    const year=debitDate[2]?Number(normDigits(debitDate[2].replace(/[^0-9０-９]/g,''))):null;
+    const month=Number(normDigits(debitDate[3])),day=Number(normDigits(debitDate[4]));
+    if(year&&validDate(year,month,day))add('scheduled_debit_date','date',validDate(year,month,day).date,debitDate[0]);
+    else add('scheduled_debit_date_partial','text',month+'/'+day,debitDate[0]);
+  }
+  return fields;
+}
+
 // Tokyo Gas paper/PDF invoices use Japanese calendar labels and a hyphen
 // between service dates. Preserve label evidence; do not infer payment.
 function extractGasFields(raw){
@@ -372,12 +417,12 @@ export function medicalAppointmentTaskSuggestion(parsed,raw,{visibility='private
 }
 
 export function parseJapaneseText(raw,{referenceYear=currentJapanYear()}={}) {
-  const text = String(raw || '').slice(0,100000);
+  const text = normalizeJapaneseDocumentText(String(raw || '').slice(0,100000));
   const category = classifyText(text);
   const clauses=interpretCriticalClauses(text);
   const issues=[];
   const dates=extractDates(text);
-  const fields=category==='topup'?extractTopupFields(text):category==='utility'?(/(?:東京ガス|ガス料金|ガス内訳)/.test(text)?extractGasFields(text):extractElectricityFields(text)):category==='card_spend'?extractCardPurchaseFields(text):category==='shopping'?extractCommerceFields(text):category==='salary'&&isSalaryDepositNotice(text)?extractSalaryDepositFields(text):[];
+  const fields=category==='topup'?extractTopupFields(text):category==='utility'?(/(?:水道局|水道料金|水道事業会計)/.test(text)?extractWaterFields(text):/(?:東京ガス|ガス料金|ガス内訳)/.test(text)?extractGasFields(text):extractElectricityFields(text)):category==='card_spend'?extractCardPurchaseFields(text):category==='shopping'?extractCommerceFields(text):category==='salary'&&isSalaryDepositNotice(text)?extractSalaryDepositFields(text):[];
   const due=dates.find(d=>d.due_hint && !/(?:お届け予定|配達予定|配送予定|口座引落|引き落とし予定|受取完了)/.test(d.source_quote));
   if (due) fields.push({field_key:'due_date',value_type:'date',normalized_value:due.date,source_quote:due.source_quote,review_state:'unreviewed'});
   for(const item of extractActionableTextFields(text,!!due,{defaultYear:referenceYear,category}))fields.push(item);
