@@ -227,30 +227,61 @@ function extractWaterFields(raw){
       source_quote:String(quote||'').trim().slice(0,190),review_state:'unreviewed'});
   };
   const money=raw=>{
-    const n=Number(String(raw).replace(/[,，]/g,''));
+    const n=Number(normDigits(String(raw)).replace(/[,，]/g,''));
     return Number.isSafeInteger(n)&&n>0?String(n):null;
   };
-  const labelled=(labels)=>new RegExp('(?:'+labels+')\\s*[:：]?\\s*(?:\\r?\\n\\s*)?(?:[¥￥]\\s*)?([0-9０-９][0-9０-９,，]*)\\s*円?');
-  const debit=labelled('口座振替予定額|口座振替金額|振替予定額').exec(text);
-  const total=labelled('合計今回料金|今回料金合計|今回請求額合計|合計請求金額|請求金額合計').exec(text);
-  const discount=labelled('口座割引予定額|口座振替割引額|口座割引額').exec(text);
-  // Prefer the explicitly stated scheduled debit; fall back to the bill total only when absent.
-  const debitValue=debit&&money(debit[1]);
-  const totalValue=total&&money(total[1]);
+  const docDate=extractDates(text)[0]?.date||'';
+  const docYear=docDate?Number(docDate.slice(0,4)):null;
+  const docMonth=docDate?Number(docDate.slice(5,7)):null;
+  const yearFromEra=(era,year)=>era==='令和'?2018+Number(year):era==='平成'?1988+Number(year):Number(year);
+  const yearMonth=/(?:令和|平成)?\s*([0-9０-９]{1,4})年\s*([0-9０-９]{1,2})月/.exec(text);
+  const monthToken='([0-9０-９]{1,2})月\\s*([0-9０-９]{1,2})日';
+  const parseMonthDay=(month,day,baseYear,quote,key)=>{
+    const m=Number(normDigits(month)),d=Number(normDigits(day));
+    if(!baseYear||m<1||m>12)return null;
+    let y=baseYear;
+    if(docMonth&&m<docMonth)y++;
+    const parsed=validDate(y,m,d);
+    if(parsed)add(key,'date',parsed.date,quote);
+    return parsed?.date||null;
+  };
+  const debit=/(?:口座振替予定額|口座振替金額|振替予定額)\s*[:：]?\s*(?:\r?\n\s*)?(?:[¥￥]\s*)?([0-9０-９][0-9０-９,，]*)\s*円?/.exec(text);
+  const total=/(?:合計今回料金|今回料金合計|今回請求額合計|合計請求金額|請求金額合計)\s*[:：]?\s*(?:\r?\n\s*)?(?:[¥￥]\s*)?([0-9０-９][0-9０-９,，]*)\s*円?/.exec(text);
+  const discount=/(?:口座割引予定額|口座振替割引額|口座割引額)\s*[:：]?\s*(?:\r?\n\s*)?(?:[¥￥]\s*)?([0-9０-９][0-9０-９,，]*)\s*円?/.exec(text);
+  const debitValue=debit&&money(debit[1]),totalValue=total&&money(total[1]);
   if(debitValue)add('amount_jpy','money',debitValue,debit[0]);
   else if(totalValue)add('amount_jpy','money',totalValue,total[0]);
   if(totalValue)add('bill_amount_jpy','money',totalValue,total[0]);
   if(discount){const v=money(discount[1]);if(v)add('account_discount_jpy','money',v,discount[0]);}
   const usage=/(?:差引使用量|使用量|使用水量)\s*[:：]?\s*([0-9０-９]+(?:\.[0-9０-９]{1,3})?)\s*(?:㎥|m³|m3)/i.exec(text);
   if(usage)add('usage_m3','text',normDigits(usage[1]),usage[0]);
+  const usageMonth=/(?:使用月分)\s*[:：]?\s*(?:令和|平成)?\s*([0-9０-９]{1,4})年\s*([0-9０-９]{1,2})月\s*(?:〜|～|~|から)\s*(?:令和|平成)?\s*([0-9０-９]{1,4})年\s*([0-9０-９]{1,2})月分?/.exec(text);
+  if(usageMonth){
+    const y1=yearFromEra('',normDigits(usageMonth[1])),m1=Number(normDigits(usageMonth[2]));
+    const y2=yearFromEra('',normDigits(usageMonth[3])),m2=Number(normDigits(usageMonth[4]));
+    const quote=usageMonth[0];
+    if(m1>=1&&m1<=12&&m2>=1&&m2<=12){
+      add('billing_month','text',y1+'-'+String(m1).padStart(2,'0'),quote);
+      add('billing_month_end','text',y2+'-'+String(m2).padStart(2,'0'),quote);
+    }
+  }
+  const servicePeriod=/(?:使用期間|ご使用期間|検針期間)\s*[:：]?\s*(?:\r?\n\s*)?([0-9０-９]{1,2})月\s*([0-9０-９]{1,2})日\s*(?:〜|～|~|–|—|から)\s*([0-9０-９]{1,2})月\s*([0-9０-９]{1,2})日/.exec(text);
+  if(servicePeriod&&docYear){
+    const quote=servicePeriod[0];
+    parseMonthDay(servicePeriod[1],servicePeriod[2],docYear,quote,'meter_period_start');
+    parseMonthDay(servicePeriod[3],servicePeriod[4],docYear,quote,'meter_period_end');
+  }
   const method=/(口座振替|払込書|クレジットカード)/.exec(text);
   if(method)add('payment_method','text',method[1],method[0]);
   const debitDate=/(口座振替予定日|振替予定日)\s*[:：]?\s*((?:令和|平成)?\s*[0-9０-９元]{1,4}年\s*)?([0-9０-９]{1,2})月\s*([0-9０-９]{1,2})日/.exec(text);
   if(debitDate){
-    const year=debitDate[2]?Number(normDigits(debitDate[2].replace(/[^0-9０-９]/g,''))):null;
-    const month=Number(normDigits(debitDate[3])),day=Number(normDigits(debitDate[4]));
-    if(year&&validDate(year,month,day))add('scheduled_debit_date','date',validDate(year,month,day).date,debitDate[0]);
-    else add('scheduled_debit_date_partial','text',month+'/'+day,debitDate[0]);
+    const explicitYear=debitDate[2]?Number(normDigits(debitDate[2].replace(/[^0-9０-９]/g,''))):null;
+    const m=Number(normDigits(debitDate[3])),d=Number(normDigits(debitDate[4]));
+    const y=explicitYear?(debitDate[2].includes('令和')?2018+explicitYear:debitDate[2].includes('平成')?1988+explicitYear:explicitYear):
+      (docYear&&docMonth&&m<docMonth?docYear+1:docYear);
+    const parsed=y?validDate(y,m,d):null;
+    if(parsed)add('scheduled_debit_date','date',parsed.date,debitDate[0]);
+    else add('scheduled_debit_date_partial','text',m+'/'+d,debitDate[0]);
   }
   return fields;
 }
